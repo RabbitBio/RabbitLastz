@@ -6,7 +6,9 @@
 # Zero external library dependencies beyond -lm -lpthread (vendors libdeflate v1.22)
 
 ifeq ($(origin CC),default)
-  ifneq ($(wildcard /opt/intel/oneapi/compiler/2024.0/bin/icx),)
+  ifneq ($(wildcard /opt/intel/oneapi/compiler/latest/bin/icx),)
+    CC := /opt/intel/oneapi/compiler/latest/bin/icx
+  else ifneq ($(wildcard /opt/intel/oneapi/compiler/2024.0/bin/icx),)
     CC := /opt/intel/oneapi/compiler/2024.0/bin/icx
   else ifneq ($(shell command -v icx 2>/dev/null),)
     CC := icx
