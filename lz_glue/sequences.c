@@ -67,6 +67,11 @@
 
 #define  sequences_owner		// (make this the owner of its globals)
 #include "sequences.h"			// interface to this module
+#ifdef __AVX512VBMI__
+#include <immintrin.h>
+#endif
+
+extern FILE* fast_lastz_open_seq_stream (const char* filename) __attribute__((weak));
 
 
 #define pathSlash '/'
@@ -994,7 +999,7 @@ static seq* private_open_sequence_file
 	if (name == NULL)
 		{
 		_seq->filename = copy_string ("(stdin)");
-		_seq->f        = stdin;
+		_seq->f        = (fast_lastz_open_seq_stream != NULL) ? fast_lastz_open_seq_stream (NULL) : stdin;
 		}
 
 	// otherwise, open the file
@@ -1027,7 +1032,7 @@ static seq* private_open_sequence_file
 		                     &isQuantum, &qCodingFilename,
 		                     &_seq->startLimit, &_seq->endLimit,
 		                     &_seq->endIsSoft);
-		_seq->f = fopen_or_die (_seq->filename, "rb");
+		_seq->f = (fast_lastz_open_seq_stream != NULL) ? fast_lastz_open_seq_stream (_seq->filename) : fopen_or_die (_seq->filename, "rb");
 		if (_seq->header != NULL)
 			{
 			_seq->headerSize   = strlen (_seq->header) + 1;
@@ -7566,9 +7571,37 @@ static void revcomp_in_place
 	{
 	u8*		left, *right;
 	u8		nuc;
+	unspos	off = 0;
 
-	left  = _seq;
-	right = left + seqLen-1;
+#ifdef __AVX512VBMI__
+	if (seqLen >= 128 && nucToComplement == nuc_to_complement)
+		{
+		static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
+			63,62,61,60,59,58,57,56, 55,54,53,52,51,50,49,48,
+			47,46,45,44,43,42,41,40, 39,38,37,36,35,34,33,32,
+			31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
+			15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0
+		};
+		const __m512i v_rev  = _mm512_load_si512 ((const void*) rev_idx);
+		const __m512i v_cmp0 = _mm512_loadu_si512 ((const void*) (nuc_to_complement +  0));
+		const __m512i v_cmp1 = _mm512_loadu_si512 ((const void*) (nuc_to_complement + 64));
+		unspos half = seqLen >> 1;
+		for ( ; off + 64 <= half ; off += 64)
+			{
+			__m512i vL  = _mm512_loadu_si512 ((const void*) (_seq + off));
+			__m512i vR  = _mm512_loadu_si512 ((const void*) (_seq + seqLen - 64 - off));
+			if (__builtin_expect (_mm512_movepi8_mask (_mm512_or_si512 (vL, vR)) != 0ULL, 0))
+				break;
+			__m512i vrL = _mm512_permutexvar_epi8 (v_rev, vL);
+			__m512i vrR = _mm512_permutexvar_epi8 (v_rev, vR);
+			_mm512_storeu_si512 ((void*) (_seq + off),               _mm512_permutex2var_epi8 (v_cmp0, vrR, v_cmp1));
+			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutex2var_epi8 (v_cmp0, vrL, v_cmp1));
+			}
+		}
+#endif
+
+	left  = _seq + off;
+	right = _seq + seqLen - 1 - off;
 	for ( ; left<=right ; left++,right--)
 		{
 		nuc    = nucToComplement[*left ];
@@ -7584,9 +7617,31 @@ static void reverse_in_place
 	{
 	u8*		left, *right;
 	u8		nuc;
+	unspos	off = 0;
 
-	left  = _seq;
-	right = left + seqLen-1;
+#ifdef __AVX512VBMI__
+	if (seqLen >= 128)
+		{
+		static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
+			63,62,61,60,59,58,57,56, 55,54,53,52,51,50,49,48,
+			47,46,45,44,43,42,41,40, 39,38,37,36,35,34,33,32,
+			31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
+			15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0
+		};
+		const __m512i v_rev = _mm512_load_si512 ((const void*) rev_idx);
+		unspos half = seqLen >> 1;
+		for ( ; off + 64 <= half ; off += 64)
+			{
+			__m512i vL = _mm512_loadu_si512 ((const void*) (_seq + off));
+			__m512i vR = _mm512_loadu_si512 ((const void*) (_seq + seqLen - 64 - off));
+			_mm512_storeu_si512 ((void*) (_seq + off),               _mm512_permutexvar_epi8 (v_rev, vR));
+			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutexvar_epi8 (v_rev, vL));
+			}
+		}
+#endif
+
+	left  = _seq + off;
+	right = _seq + seqLen - 1 - off;
 	for ( ; left<=right ; left++,right--)
 		{ nuc = *left;  *left = *right;  *right = nuc; }
 	}
@@ -7721,12 +7776,7 @@ char* copy_reverse_of_string
 	unspos	len)
 	{
 	char* r = malloc_or_die ("copy_reverse_of_string", (size_t)(len+1));
-	char* t;
-
-	for (t=r+len-1 ; t>=r ; t--)
-		*t = *s++;
-
-	r[len] = 0;
+	strncpy_reverse (r, s, len);
 	return r;
 	}
 
@@ -7756,10 +7806,23 @@ void strncpy_reverse
 	char*	s,
 	unspos	len)
 	{
-	char* t;
-
-	for (t=d+len-1 ; t>=d ; t--)
-		*t = *s++;
+	unspos i = 0;
+#ifdef __AVX512VBMI__
+	static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
+		63,62,61,60,59,58,57,56, 55,54,53,52,51,50,49,48,
+		47,46,45,44,43,42,41,40, 39,38,37,36,35,34,33,32,
+		31,30,29,28,27,26,25,24, 23,22,21,20,19,18,17,16,
+		15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0
+	};
+	const __m512i v_rev = _mm512_load_si512 ((const void*) rev_idx);
+	for ( ; i + 64 <= len ; i += 64)
+		{
+		__m512i v = _mm512_loadu_si512 ((const void*) (s + len - 64 - i));
+		_mm512_storeu_si512 ((void*) (d + i), _mm512_permutexvar_epi8 (v_rev, v));
+		}
+#endif
+	for ( ; i < len ; i++)
+		d[i] = s[len - 1 - i];
 
 	d[len] = 0;
 	}
@@ -8169,12 +8232,16 @@ static void parse_sequence_name
 	extParse = strstr (fname, ".2bit/");
 	if (extParse != NULL)
 		slashParse = extParse+5;
-	else
-		{
-		extParse = strstr (fname, ".hsx/");
-		if (extParse != NULL)
-			slashParse = extParse+4;
-		}
+	else if ((extParse = strstr (fname, ".2bit.gz/")) != NULL)
+		slashParse = extParse+8;
+	else if ((extParse = strstr (fname, ".2bit.bgz/")) != NULL)
+		slashParse = extParse+9;
+	else if ((extParse = strstr (fname, ".hsx/")) != NULL)
+		slashParse = extParse+4;
+	else if ((extParse = strstr (fname, ".hsx.gz/")) != NULL)
+		slashParse = extParse+7;
+	else if ((extParse = strstr (fname, ".hsx.bgz/")) != NULL)
+		slashParse = extParse+8;
 
 	if (slashParse != NULL)
 		{

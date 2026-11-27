@@ -3390,18 +3390,42 @@ typedef struct {
 	u32      tag32;
 } SoaDp16Buf;
 
+typedef struct {
+	score*   cc0;
+	score*   dd0;
+	score*   cc1;
+	score*   dd1;
+	u32      cap;
+} SoaDp32Buf;
+
 static _Thread_local SoaDp16Buf tls_soa16 = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
+static _Thread_local SoaDp32Buf tls_soa32 = { NULL, NULL, NULL, NULL, 0 };
 static _Thread_local const scoreset* tls_sub32_scoring = NULL;
+static _Thread_local int tls_sub32_ok = 0;
 static _Thread_local int16_t tls_sub32[256][32] __attribute__((aligned(64)));
 
 static void ensure_sub32_lut(const scoreset* sc) {
 	if (__builtin_expect(tls_sub32_scoring == sc, 1)) return;
+	int ok = (sc->rowsAreDna && sc->colsAreDna) ? 1 : 0;
 	for (int ch = 0; ch < 256; ch++) {
 		const score* row = sc->sub[ch];
-		tls_sub32[ch][0] = (int16_t)row[0];
-		for (int k = 1; k <= 26; k++) tls_sub32[ch][k] = (int16_t)row['A' + k - 1];
-		for (int k = 27; k < 32; k++) tls_sub32[ch][k] = (int16_t)row[0];
+		score r0 = row[0];
+		tls_sub32[ch][0] = (r0 <= -32768) ? NEG_INF_16 : (r0 > 32767 ? 32767 : (int16_t)r0);
+		if (r0 > -32768 && (r0 < -10000 || r0 > 1000)) ok = 0;
+		for (int k = 1; k <= 26; k++) {
+			score su = row['A' + k - 1];
+			score sl = row['a' + k - 1];
+			if (ch != 0 && su != sl) ok = 0;
+			if (su <= -32768) {
+				tls_sub32[ch][k] = NEG_INF_16;
+			} else {
+				if (su < -10000 || su > 1000) ok = 0;
+				tls_sub32[ch][k] = (int16_t)su;
+			}
+		}
+		for (int k = 27; k < 32; k++) tls_sub32[ch][k] = tls_sub32[ch][0];
 	}
+	tls_sub32_ok = ok;
 	tls_sub32_scoring = sc;
 }
 
@@ -3541,6 +3565,263 @@ static __attribute__((noinline)) int32_t dp_scalar_block_fallback(
 	return i_cur;
 }
 
+static void soa32_ensure(SoaDp16Buf* b16, SoaDp32Buf* b32, u32 needed) {
+	u32 want = needed + 128u;
+	if (want > b16->cap) soa16_ensure(b16, needed);
+	if (want <= b32->cap) return;
+	u32 old_cap = b32->cap;
+	u32 ncap = old_cap ? (want + old_cap / 4u + 1024u) : (want + 2048u);
+	ncap = (ncap + 63u) & ~63u;
+
+	score* n_cc0 = (score*)soa16_alloc64((size_t)ncap * sizeof(score));
+	score* n_dd0 = (score*)soa16_alloc64((size_t)ncap * sizeof(score));
+	score* n_cc1 = (score*)soa16_alloc64((size_t)ncap * sizeof(score));
+	score* n_dd1 = (score*)soa16_alloc64((size_t)ncap * sizeof(score));
+
+	if (old_cap > 0) {
+		memcpy(n_cc0, b32->cc0, (size_t)old_cap * sizeof(score));
+		memcpy(n_dd0, b32->dd0, (size_t)old_cap * sizeof(score));
+		memcpy(n_cc1, b32->cc1, (size_t)old_cap * sizeof(score));
+		memcpy(n_dd1, b32->dd1, (size_t)old_cap * sizeof(score));
+		free(b32->cc0); free(b32->dd0); free(b32->cc1); free(b32->dd1);
+	}
+	b32->cc0 = n_cc0; b32->dd0 = n_dd0;
+	b32->cc1 = n_cc1; b32->dd1 = n_dd1;
+	b32->cap = ncap;
+}
+
+// Universal 32-bit exact scalar fallback for extreme scores, !trimToPeak (--noytrim), quantum DNA, or case-sensitive gapped matrices
+static __attribute__((noinline)) score ydrop_one_sided_align_scalar32
+   (alignio*	io,
+	int			reversed,
+	u8*			A,
+	u8*			B,
+	unspos		M,
+	unspos		N,
+	int			trimToPeak,
+	editscript** script,
+	unspos*		_end1,
+	unspos*		_end2)
+	{
+	tback*		tb     = io->tb;
+	int			tbLen  = tb->size;
+	scorerow*	allSub = io->scoring->sub;
+	score		gapE   = io->scoring->gapExtend;
+	score		gapOE  = io->scoring->gapOpen + gapE;
+	score		yDrop  = io->yDrop;
+	int			yDropTail;
+	unspos		anchor1 = io->anchor1, anchor2 = io->anchor2;
+	sgnpos		L = 0, R = N + 1, NN;
+	unspos		LY, RY, prevLY, row, col = 0, npCol, end1 = 0, end2 = 0;
+	int			endIsBoundary = false, tbNeeded;
+	score		bestScore = 0, boundaryScore = negInf;
+	activeseg*	active = NULL;
+	galign*		rightAlign = io->rightAlign, *leftAlign = io->leftAlign;
+	galign*		alignList = (!reversed) ? io->aboveList : io->belowList;
+	aliseg*		rightSeg = io->rightSeg, *leftSeg = io->leftSeg;
+	u8*			tbp;
+	u8			link = 0, op, prevOp;
+
+	if (gapE != 0)
+		yDropTail = (yDrop / gapE) + 6;
+	else {
+		int maxYDropTail = 500 * 1000;
+		yDropTail = (N < (unsigned int)maxYDropTail) ? (int)(N + 1) : maxYDropTail;
+	}
+
+	if (leftSeg != NULL) {
+		L = signed_difference(leftSeg->b2, anchor2);
+		if (leftSeg->type == diagSeg) L -= signed_difference(leftSeg->b1, anchor1);
+	}
+	if (rightSeg != NULL) {
+		R = signed_difference(rightSeg->b2, anchor2);
+		if (rightSeg->type == diagSeg) R -= signed_difference(rightSeg->b1, anchor1);
+	}
+	if (reversed) {
+		sgnpos temp = 0;
+		if      ((leftSeg == NULL) && (rightSeg != NULL)) { L = -R + 1; R = N + 1; }
+		else if ((leftSeg != NULL) && (rightSeg == NULL)) { R = -L - 1; L = 0;     }
+		else if ((leftSeg != NULL) && (rightSeg != NULL)) { temp = -L - 1; L = -R + 1; R = temp; }
+	}
+
+	tbrow_needed(minTbRowsNeeded);
+	tbRow[0] = 0;
+	tbp = tb->space;
+
+	tbNeeded = yDropTail;
+	if (tbNeeded > tbLen) suicide("not enough space in trace_back array");
+
+	SoaDp16Buf* dpBuf   = &tls_soa16;
+	SoaDp32Buf* dpBuf32 = &tls_soa32;
+	soa32_ensure(dpBuf, dpBuf32, (u32)tbNeeded);
+	score* prevCC = dpBuf32->cc0;
+	score* prevDD = dpBuf32->dd0;
+	score* curCC  = dpBuf32->cc1;
+	score* curDD  = dpBuf32->dd1;
+
+	{
+		score cTemp = 0, c = -gapOE;
+		prevCC[0] = 0;
+		prevDD[0] = c;
+		*(tbp++) = 0;
+		for (col = 1; (col <= N) && (cTemp >= -yDrop); col++) {
+			prevCC[col] = cTemp = c;
+			prevDD[col] = c - gapOE;
+			c -= gapE;
+			*(tbp++) = cFromI;
+		}
+		LY = 0;
+		RY = col;
+	}
+
+	for (row = 1; row <= M; row++) {
+		prevLY = LY;
+		update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+		if (RY < LY) RY = LY;
+		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
+		tbNeeded = (int)(RY - LY) + yDropTail;
+		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
+		if (bufNeed + 128u > dpBuf32->cap || bufNeed + 128u > dpBuf->cap) {
+			int curIs1 = (curCC == dpBuf32->cc1);
+			soa32_ensure(dpBuf, dpBuf32, bufNeed);
+			if (curIs1) { prevCC = dpBuf32->cc0; prevDD = dpBuf32->dd0; curCC = dpBuf32->cc1; curDD = dpBuf32->dd1; }
+			else        { prevCC = dpBuf32->cc1; prevDD = dpBuf32->dd1; curCC = dpBuf32->cc0; curDD = dpBuf32->dd0; }
+		}
+
+		u32 maskTag = 0;
+		if (active != NULL || alignList != NULL) {
+			dpBuf->tag32++;
+			if (dpBuf->tag32 == 0) {
+				memset(dpBuf->mask, 0, (size_t)dpBuf->cap * sizeof(u32));
+				dpBuf->tag32 = 1;
+			}
+			maskTag = dpBuf->tag32;
+			update_active_segs(reversed, &active, &alignList, dpBuf->mask - prevLY, maskTag,
+			                   row, anchor1, anchor2, LY, RY);
+		}
+
+		tbrow_needed(row + 1);
+		if ((tbp - tb->space) + tbNeeded >= tbLen) {
+			if (gapped_extend_inhibitTruncationReport) goto dp32_finished;
+			if (!reversed)
+				fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");",
+				        end1 + anchor1 + 1, end2 + anchor2 + 1);
+			else
+				fprintf(stderr, "truncating alignment starting at (" unsposCommaFmt ");",
+				        anchor1 + 2 - end1, anchor2 + 2 - end2);
+			fprintf(stderr, "  anchor at (" unsposCommaFmt ")\n", anchor1, anchor2);
+			if (!haveReportedTruncation) {
+				haveReportedTruncation = true;
+				fprintf(stderr, "truncation can be reduced by using --allocate:traceback to increase traceback memory\n");
+			}
+			goto dp32_finished;
+		}
+		tbRow[row] = (u32)((tbp - tb->space) - LY);
+
+		const score* sub = allSub[A[row]];
+		const u32* dpMask = dpBuf->mask;
+		const int has_active = (active != NULL);
+		unspos colEnd = (RY <= N + 1) ? RY : (N + 1);
+		col = LY;
+		npCol = col;
+		score i_cur = negInf, c_cur = negInf;
+		u32 q = 0;
+
+		for (; col < colEnd; col++) {
+			u32 p = col - prevLY;
+			score d = prevDD[p];
+			score c = c_cur;
+			score thresh = bestScore - yDrop;
+
+			if (has_active && dpMask[p] == maskTag) {
+				c_cur = prevCC[p] + sub[B[col + 1]];
+				if (col == LY) LY++;
+				else { i_cur = negInf; curDD[q] = curCC[q] = negInf; q++; }
+				*(tbp++) = 0;
+				continue;
+			}
+			if ((d > c) || (i_cur > c)) {
+				if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
+				else            { c = i_cur; link = cFromI | iExtend | dExtend; }
+				if (c < thresh) {
+					c_cur = prevCC[p] + sub[B[col + 1]];
+					if (col == LY) LY++;
+					else { i_cur = negInf; curDD[q] = curCC[q] = negInf; q++; }
+					*(tbp++) = 0;
+					continue;
+				}
+				i_cur -= gapE;
+				curDD[q] = d - gapE;
+			} else {
+				if (c < thresh) {
+					c_cur = prevCC[p] + sub[B[col + 1]];
+					if (col == LY) LY++;
+					else { i_cur = negInf; curDD[q] = curCC[q] = negInf; q++; }
+					*(tbp++) = 0;
+					continue;
+				}
+				if (c >= bestScore) { bestScore = c; end1 = row; end2 = col; endIsBoundary = false; }
+				if ((!trimToPeak) && (c >= boundaryScore) && ((row == M) || (col == N))) {
+					boundaryScore = c; end1 = row; end2 = col; endIsBoundary = true;
+				}
+				score cOpen = c - gapOE;
+				d -= gapE;
+				if (cOpen > d) { curDD[q] = cOpen; link = cFromC; }
+				else           { curDD[q] = d;     link = cFromC | dExtend; }
+				i_cur -= gapE;
+				if (cOpen > i_cur) i_cur = cOpen;
+				else               link |= iExtend;
+			}
+			npCol = col;
+			curCC[q] = c;
+			q++;
+			c_cur = prevCC[p] + sub[B[col + 1]];
+			*(tbp++) = link;
+		}
+
+		if (LY >= RY) goto dp32_finished;
+
+		NN = ((rightSeg != NULL) && (R > 0)) ? (R - 1) : ((sgnpos)N);
+		if (RY > npCol + 1) {
+			RY = npCol + 1;
+			q = RY - LY;
+		} else {
+			score thresh = bestScore - yDrop;
+			while ((i_cur >= thresh) && (((sgnpos)RY) <= NN)) {
+				curCC[q] = i_cur;
+				curDD[q] = i_cur - gapOE;
+				q++;
+				i_cur -= gapE;
+				*(tbp++) = cFromI;
+				RY++;
+			}
+		}
+		if (((sgnpos)RY) <= NN) {
+			curCC[q] = negInf;
+			curDD[q] = negInf;
+			RY++;
+		}
+		score* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
+		score* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
+	}
+
+dp32_finished:
+	*(_end1) = row = end1;
+	*(_end2) = col = end2;
+	for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
+		link = tb->space[tbRow[row] + col];
+		op = link & cidBits;
+		if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
+		if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
+		if      (op == cFromI) {         col--; edit_script_ins(script, 1); }
+		else if (op == cFromD) { row--;         edit_script_del(script, 1); }
+		else                   { row--;  col--; edit_script_sub(script, 1); }
+	}
+	filter_active_segs(&active, 2);
+	return endIsBoundary ? boundaryScore : bestScore;
+	}
+
 // M4A 32-lane hardware-saturated int16/uint16 AVX-512BW DP:
 // - 2-cycle loop-carried dependency on i_cur (in-register ZMM)
 // - Full 5-step SEGMENTED Kogge-Stone for ARBITRARY non-contiguous pruning masks in BOTH Phase B & Phase C!
@@ -3594,6 +3875,13 @@ static score ydrop_one_sided_align
 	gapE   = io->scoring->gapExtend;
 	gapOE  = io->scoring->gapOpen + gapE;
 	yDrop  = io->yDrop;
+
+	if (__builtin_expect(!(tls_sub32_ok && trimToPeak &&
+	                       gapE >= 0 && gapE <= 300 &&
+	                       gapOE >= 0 && gapOE <= 10000 &&
+	                       yDrop >= 0 && yDrop <= 14000), 0)) {
+		return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
+	}
 
 	tb    = io->tb;
 	tbLen = tb->size;

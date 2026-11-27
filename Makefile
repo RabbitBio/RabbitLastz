@@ -14,12 +14,19 @@ ifeq ($(origin CC),default)
   endif
 endif
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue -Ithird_party/libdeflate
-WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
+VERSION_DEFS := \
+	-DVERSION_MAJOR="\"1\"" \
+	-DVERSION_MINOR="\"04\"" \
+	-DVERSION_SUBMINOR="\"61\"" \
+	-DREVISION_DATE="\"20260929\"" \
+	-DSUBVERSION_REV="\"\""
+
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -Ilz_glue -Ithird_party/libdeflate
+WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
 ifneq ($(findstring icx,$(CC)),)
-  OPT_CFLAGS  := -O3 -xHost -flto -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
-  OPT_LDFLAGS := -O3 -flto
+  OPT_CFLAGS  := -O3 -xHost -fp-model=precise -flto -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
+  OPT_LDFLAGS := -O3 -fp-model=precise -flto
 else ifneq ($(findstring clang,$(CC)),)
   OPT_CFLAGS  := -O3 -march=native -mtune=native -flto $(WARN_BASE) -Wno-deprecated-non-prototype
   OPT_LDFLAGS := -O3 -march=native -flto
@@ -28,10 +35,12 @@ else
   OPT_LDFLAGS := -O3 -march=native -flto=auto
 endif
 
-CFLAGS  ?= $(OPT_CFLAGS) $(BASE_DEFS)
-LDFLAGS ?= $(OPT_LDFLAGS) -lm -lpthread
+EXTRA_CFLAGS  ?=
+EXTRA_LDFLAGS ?=
+CFLAGS  ?= $(OPT_CFLAGS) $(BASE_DEFS) $(EXTRA_CFLAGS)
+LDFLAGS ?= $(OPT_LDFLAGS) $(EXTRA_LDFLAGS) -lm -lpthread
 
-GLUE_SRCS = \
+GLUE_CORE_SRCS = \
 	lz_glue/gapped_extend.c \
 	lz_glue/segment.c \
 	lz_glue/edit_script.c \
@@ -46,6 +55,25 @@ GLUE_SRCS = \
 	lz_glue/coverage_dist.c \
 	lz_glue/continuity_dist.c
 
+GLUE_CLI_SRCS = \
+	lz_glue/lastz.c \
+	lz_glue/infer_scores.c \
+	lz_glue/pos_table.c \
+	lz_glue/quantum.c \
+	lz_glue/seed_search.c \
+	lz_glue/diag_hash.c \
+	lz_glue/chain.c \
+	lz_glue/tweener.c \
+	lz_glue/masking.c \
+	lz_glue/output.c \
+	lz_glue/gfa.c \
+	lz_glue/lav.c \
+	lz_glue/axt.c \
+	lz_glue/maf.c \
+	lz_glue/sam.c \
+	lz_glue/text_align.c \
+	lz_glue/capsule.c
+
 LDEF_SRCS = \
 	third_party/libdeflate/lib/deflate_decompress.c \
 	third_party/libdeflate/lib/gzip_decompress.c \
@@ -55,8 +83,10 @@ LDEF_SRCS = \
 	third_party/libdeflate/lib/utils.c \
 	third_party/libdeflate/lib/x86/cpu_features.c
 
-CORE_OBJS = fast_engine.o $(GLUE_SRCS:.c=.o)
-LDEF_OBJS = $(LDEF_SRCS:.c=.o)
+GLUE_CORE_OBJS = $(GLUE_CORE_SRCS:.c=.o)
+GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
+CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
+LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
 
 all: bench_1core alnfill_fast fast_lastz
 
@@ -69,7 +99,7 @@ bench_1core: bench_1core.o $(CORE_OBJS)
 alnfill_fast: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-fast_lastz: fast_lastz_cli.o $(CORE_OBJS) $(LDEF_OBJS)
+fast_lastz: fast_cli_bridge.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 clean:
