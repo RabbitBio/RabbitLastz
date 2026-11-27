@@ -3465,11 +3465,87 @@ static inline int16_t vec_hmax_i16(__m512i v) {
 	return (int16_t)_mm_extract_epi16(m1, 0);
 }
 
-// M3C 32-lane biased-uint16 AVX-512BW DP:
-// - 2-cycle loop-carried dependency on i_cur (in-register ZMM, zero GPR round-trip!)
-// - 3x 1-cycle in-lane bslli_epi128 + 2x cross-lane permute Kogge-Stone
-// - Vectorized sc_best, vectorized sc_mixed (suffix pruning), vectorized Phase C masked tail
-// - Precomputed L1 sub32 LUT (eliminates per-row 26-iter loop)
+// Cold out-of-line exact scalar fallback (<0.01% of blocks: active-segment hit OR peak+prune in same block).
+// Keeping this out-of-line eliminates cold-path register pressure and stack spills in the AVX-512 loop!
+static __attribute__((noinline)) int32_t dp_scalar_block_fallback(
+	const int16_t* prevCC, const int16_t* prevDD,
+	int16_t* curCC, int16_t* curDD,
+	const u32* dpMask, u32 maskTag, int has_active,
+	const u8* B, const score* sub, u8* tbp,
+	u32 col0, u32 prevLY, u32 count,
+	score gapE, score gapOE, score yDrop,
+	int32_t baseScore, int32_t* io_bestRel, score* io_bestScore,
+	unspos row, unspos* io_end1, unspos* io_end2, int* io_endIsBoundary,
+	unspos* io_npCol, int32_t i_cur
+) {
+	u32 p0 = col0 - prevLY;
+	int32_t bestRel = *io_bestRel;
+	unspos npCol = *io_npCol;
+	int32_t c_sc = clamp16((int32_t)prevCC[p0 - 1] + sub[B[col0]]);
+	u8 link;
+	for (u32 k = 0; k < count; k++) {
+		u32 ck = col0 + k;
+		u32 pk = p0 + k;
+		int32_t d = (int32_t)prevDD[pk];
+		int32_t c = c_sc;
+		if (has_active && dpMask[pk] == maskTag) {
+			c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
+			i_cur = (int32_t)NEG_INF_16;
+			curDD[k] = curCC[k] = NEG_INF_16;
+			tbp[k] = 0;
+			continue;
+		}
+		int32_t thresh = bestRel - yDrop;
+		if ((d > c) || (i_cur > c)) {
+			if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
+			else            { c = i_cur; link = cFromI | iExtend | dExtend; }
+			if (c < thresh) {
+				c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
+				i_cur = (int32_t)NEG_INF_16;
+				curDD[k] = curCC[k] = NEG_INF_16;
+				tbp[k] = 0;
+				continue;
+			}
+			i_cur = clamp16(i_cur - gapE);
+			curDD[k] = clamp16(d - gapE);
+		} else {
+			if (c < thresh) {
+				c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
+				i_cur = (int32_t)NEG_INF_16;
+				curDD[k] = curCC[k] = NEG_INF_16;
+				tbp[k] = 0;
+				continue;
+			}
+			if (c >= bestRel) {
+				bestRel = c;
+				*io_bestScore = baseScore + c;
+				*io_end1 = row;
+				*io_end2 = ck;
+				*io_endIsBoundary = false;
+			}
+			int32_t cOpen = c - gapOE;
+			d = clamp16(d - gapE);
+			if (cOpen > d) { curDD[k] = clamp16(cOpen); link = cFromC; }
+			else           { curDD[k] = (int16_t)d;     link = cFromC | dExtend; }
+			i_cur = clamp16(i_cur - gapE);
+			if (cOpen > i_cur) i_cur = clamp16(cOpen);
+			else               link |= iExtend;
+		}
+		npCol = ck;
+		curCC[k] = (int16_t)c;
+		c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
+		tbp[k] = link;
+	}
+	*io_bestRel = bestRel;
+	*io_npCol   = npCol;
+	return i_cur;
+}
+
+// M4A 32-lane hardware-saturated int16/uint16 AVX-512BW DP:
+// - 2-cycle loop-carried dependency on i_cur (in-register ZMM)
+// - Full 5-step SEGMENTED Kogge-Stone for ARBITRARY non-contiguous pruning masks in BOTH Phase B & Phase C!
+//   Eliminates ~100M remaining scalar cells (~99.99% of all DP cells run pure AVX-512BW!)
+// - Out-of-line rare scalar fallback -> low register pressure in hot loop
 static score ydrop_one_sided_align
    (alignio*	io,
 	int			reversed,
@@ -3598,6 +3674,7 @@ static score ydrop_one_sided_align
 	const __m512i v_gapE       = _mm512_set1_epi16((int16_t)gapE);
 	const __m512i v_gapOE      = _mm512_set1_epi16((int16_t)gapOE);
 	const __m512i v_neginf     = _mm512_set1_epi16(NEG_INF_16);
+	const __m512i v_zero       = _mm512_setzero_si512();
 	const __m512i v_31         = _mm512_set1_epi16(31);
 	const __m512i v_31E        = _mm512_set1_epi16((int16_t)(31 * gapE));
 	const __m512i v_32E        = _mm512_set1_epi16((int16_t)(32 * gapE));
@@ -3721,7 +3798,7 @@ static score ydrop_one_sided_align
 		const int has_active = (active != NULL);
 
 		if (__builtin_expect(trimToPeak && (colEnd > col + 4u), 1)) {
-			// --- Phase A: scalar left-peeling until first non-pruned cell (so col > LY and col > prevLY) ---
+			// --- Phase A: scalar left-peeling until first non-pruned cell ---
 			while (col < colEnd) {
 				u32 p = col - prevLY;
 				int32_t d = (int32_t)prevDD[p];
@@ -3773,7 +3850,7 @@ static score ydrop_one_sided_align
 				break;
 			}
 
-			// --- Phase B + C: 32-lane biased-uint16 AVX-512BW loop (including masked final tail!) ---
+			// --- Phase B + C: 32-lane AVX-512BW (with Segmented Kogge-Stone for ANY m_pruned!) ---
 			if (col < colEnd && col > prevLY) {
 				const __m512i v_sub_row = _mm512_load_si512((const void *)tls_sub32[aCh]);
 				const __m512i v_mtag    = _mm512_set1_epi32((int)maskTag);
@@ -3789,56 +3866,13 @@ static score ydrop_one_sided_align
 						__mmask16 mm1 = _mm512_cmpeq_epi32_mask(_mm512_loadu_si512((const void *)(dpMask + p + 16u)), v_mtag);
 						if (__builtin_expect((mm0 | mm1) != 0, 0)) {
 							i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_iin_u), 0));
-							int32_t c_sc = clamp16((int32_t)prevCC[p - 1] + sub[B[col]]);
-							for (u32 k = 0; k < 32u; k++) {
-								u32 ck = col + k;
-								u32 pk = p + k;
-								int32_t d = (int32_t)prevDD[pk];
-								int32_t c = c_sc;
-								if (dpMask[pk] == maskTag) {
-									c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-									i_cur = (int32_t)NEG_INF_16;
-									curDD[q] = curCC[q] = NEG_INF_16;
-									q++; *(tbp++) = 0;
-									continue;
-								}
-								int32_t thresh = bestRel - yDrop;
-								if ((d > c) || (i_cur > c)) {
-									if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
-									else            { c = i_cur; link = cFromI | iExtend | dExtend; }
-									if (c < thresh) {
-										c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-										i_cur = (int32_t)NEG_INF_16;
-										curDD[q] = curCC[q] = NEG_INF_16;
-										q++; *(tbp++) = 0;
-										continue;
-									}
-									i_cur = clamp16(i_cur - gapE);
-									curDD[q] = clamp16(d - gapE);
-								} else {
-									if (c < thresh) {
-										c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-										i_cur = (int32_t)NEG_INF_16;
-										curDD[q] = curCC[q] = NEG_INF_16;
-										q++; *(tbp++) = 0;
-										continue;
-									}
-									if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = ck; endIsBoundary = false; }
-									int32_t cOpen = c - gapOE;
-									d = clamp16(d - gapE);
-									if (cOpen > d) { curDD[q] = clamp16(cOpen); link = cFromC; }
-									else           { curDD[q] = (int16_t)d;     link = cFromC | dExtend; }
-									i_cur = clamp16(i_cur - gapE);
-									if (cOpen > i_cur) i_cur = clamp16(cOpen);
-									else               link |= iExtend;
-								}
-								npCol = ck;
-								curCC[q] = (int16_t)c;
-								q++;
-								c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-								*(tbp++) = link;
-							}
-							col += 32u;
+							i_cur = dp_scalar_block_fallback(
+								prevCC, prevDD, curCC + q, curDD + q,
+								dpMask, maskTag, 1, B, sub, tbp,
+								col, prevLY, 32u, gapE, gapOE, yDrop,
+								baseScore, &bestRel, &bestScore,
+								row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+							q += 32u; tbp += 32u; col += 32u;
 							v_best   = _mm512_set1_epi16((int16_t)bestRel);
 							v_thresh = _mm512_set1_epi16((int16_t)(bestRel - yDrop));
 							v_iin_u  = _mm512_set1_epi16((int16_t)to_biased_u16(i_cur));
@@ -3846,17 +3880,17 @@ static score ydrop_one_sided_align
 						}
 					}
 
-					// 1. Diagonal match/mismatch scores + prevDD
+					// 1. Diagonal scores + prevDD
 					__m512i v_pcc = _mm512_loadu_si512((const void *)(prevCC + p - 1));
 					__m512i v_b   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
 					__m512i v_sub = _mm512_permutexvar_epi16(_mm512_and_si512(v_b, v_31), v_sub_row);
 					__m512i v_cd  = _mm512_adds_epi16(v_pcc, v_sub);
 					__m512i v_d   = _mm512_loadu_si512((const void *)(prevDD + p));
 
-					// 2. Biased-uint16 Kogge-Stone (INDEPENDENT of v_iin_u! 3x 1-cycle bslli + 2x permute!)
+					// 2. Unbroken biased-uint16 Kogge-Stone (independent of v_iin_u!)
 					__mmask32 m_cand = _mm512_cmpge_epi16_mask(v_cd, v_d) & _mm512_cmpge_epi16_mask(v_cd, v_thresh);
-					__m512i v_u = _mm512_maskz_add_epi16(m_cand, v_cd, v_bias_oe_kE);
-					v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 2));
+					__m512i v_u0 = _mm512_maskz_add_epi16(m_cand, v_cd, v_bias_oe_kE);
+					__m512i v_u  = _mm512_max_epu16(v_u0, _mm512_bslli_epi128(v_u0, 2));
 					v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 4));
 					v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 8));
 					v_u = _mm512_max_epu16(v_u, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_u));
@@ -3878,7 +3912,7 @@ static score ydrop_one_sided_align
 					__mmask32 m_pruned = _mm512_cmplt_epi16_mask(v_c, v_thresh);
 
 					if (__builtin_expect((m_best == 0u) && (m_pruned == 0u), 1)) {
-						// FAST PATH (~90% of all cells): 100% pure AVX-512BW!
+						// FAST PATH (~93% of all blocks)
 						__mmask32 m_gap   = _mm512_cmpgt_epi16_mask(v_di, v_cd);
 						__mmask32 m_dgei  = _mm512_cmpge_epi16_mask(v_d, v_i);
 						__m512i v_copen   = _mm512_subs_epi16(v_cd, v_gapOE);
@@ -3902,16 +3936,86 @@ static score ydrop_one_sided_align
 						continue;
 					}
 
-					// Handle m_best != 0 in pure AVX-512 whenever no cell in block is pruned under new bestRel!
-					if (m_best != 0u && m_pruned == 0u) {
+					if (m_best == 0u) {
+						// ANY pruning pattern (all-pruned, contiguous, OR arbitrary non-contiguous holes!): 100% pure AVX-512BW!
+						if (m_pruned == 0xFFFFFFFFu) {
+							_mm512_storeu_si512((void *)(curCC + q), v_neginf);
+							_mm512_storeu_si512((void *)(curDD + q), v_neginf);
+							_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
+							v_iin_u = v_zero;
+							q += 32u; tbp += 32u; col += 32u;
+							continue;
+						}
+						uint32_t surv = ~(uint32_t)m_pruned;
+						uint32_t s_low = surv & (0u - surv);
+						__m512i v_i_eff, v_di_e, v_c_e, v_u_seg;
+						if (((surv + s_low) & surv) == 0u) {
+							// Single contiguous surviving interval [a..b]: zero extra Kogge-Stone!
+							v_u_seg = v_u;
+							v_i_eff = (surv & 1u) ? v_i : _mm512_add_epi16(_mm512_subs_epu16(v_u_prev, v_km1_E), v_neginf);
+						} else {
+							// General non-contiguous holes: 5-step Segmented Kogge-Stone stopping at EVERY pruned lane!
+							uint32_t s1  = surv;
+							uint32_t s2  = s1 & (s1 << 1);
+							uint32_t s4  = s2 & (s2 << 2);
+							uint32_t s8  = s4 & (s4 << 4);
+							uint32_t s16 = s8 & (s8 << 8);
+							v_u_seg = _mm512_maskz_mov_epi16((__mmask32)s1, v_u0);
+							v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s1,  v_u_seg, _mm512_maskz_permutexvar_epi16(0xFFFFFFFEu, v_idx_sh1, v_u_seg));
+							v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s2,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 15));
+							v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s4,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 14));
+							v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s8,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 12));
+							v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s16, v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero,  8));
+
+							__m512i v_up  = _mm512_maskz_permutexvar_epi16(0xFFFFFFFEu, v_idx_sh1, v_u_seg);
+							__m512i v_iu  = _mm512_subs_epu16(v_up, v_km1_E);
+							uint32_t pm   = (uint32_t)m_pruned;
+							uint32_t pre  = (pm & (0u - pm)) - 1u;
+							if (pre) v_iu = _mm512_mask_max_epu16(v_iu, (__mmask32)pre, v_iu, _mm512_subs_epu16(v_iin_u, v_kE));
+							v_i_eff = _mm512_add_epi16(v_iu, v_neginf);
+						}
+						v_di_e = _mm512_max_epi16(v_d, v_i_eff);
+						v_c_e  = _mm512_max_epi16(v_cd, v_di_e);
+						__mmask32 m_gap   = _mm512_cmpgt_epi16_mask(v_di_e, v_cd);
+						__mmask32 m_dgei  = _mm512_cmpge_epi16_mask(v_d, v_i_eff);
+						__m512i v_copen   = _mm512_subs_epi16(v_cd, v_gapOE);
+						__m512i v_dmE     = _mm512_subs_epi16(v_d, v_gapE);
+						__m512i v_imE     = _mm512_subs_epi16(v_i_eff, v_gapE);
+
+						__mmask32 m_dext  = _mm512_cmpge_epi16_mask(v_dmE, v_copen);
+						__mmask32 m_iext  = _mm512_cmpge_epi16_mask(v_imE, v_copen);
+						__m512i v_dd_B    = _mm512_max_epi16(v_copen, v_dmE);
+						__m512i v_lnk_B   = _mm512_or_si512(_mm512_maskz_mov_epi16(m_dext, v_dExt),
+						                                    _mm512_maskz_mov_epi16(m_iext, v_iExt));
+						__m512i v_lnk_A   = _mm512_mask_blend_epi16(m_dgei, v_cFromI_all, v_cFromD_all);
+						__m512i v_dd_out  = _mm512_mask_blend_epi16(m_gap, v_dd_B, v_dmE);
+						__m512i v_lnk_out = _mm512_mask_blend_epi16(m_gap, v_lnk_B, v_lnk_A);
+
+						__mmask32 ms = (__mmask32)surv;
+						_mm512_storeu_si512((void *)(curCC + q), _mm512_mask_blend_epi16(ms, v_neginf, v_c_e));
+						_mm512_storeu_si512((void *)(curDD + q), _mm512_mask_blend_epi16(ms, v_neginf, v_dd_out));
+						_mm256_storeu_si256((__m256i *)tbp, _mm512_cvtepi16_epi8(_mm512_maskz_mov_epi16(ms, v_lnk_out)));
+
+						if (surv & 0x80000000u) {
+							v_iin_u = _mm512_subs_epu16(_mm512_permutexvar_epi16(v_idx31, v_u_seg), v_31E);
+						} else {
+							v_iin_u = v_zero;
+						}
+						npCol = col + (31u - (u32)__builtin_clz(surv));
+						q += 32u; tbp += 32u; col += 32u;
+						continue;
+					}
+
+					// Handle m_best != 0 && m_pruned == 0 in pure AVX-512 whenever no cell prunes under new bestRel!
+					if (m_pruned == 0u) {
 						__mmask32 m_gap = _mm512_cmpgt_epi16_mask(v_di, v_cd);
 						__mmask32 m_upd = (~m_gap) & m_best;
 						int ok_vec = 1;
 						int32_t new_best = bestRel;
 						if (m_upd != 0u) {
 							new_best = (int32_t)vec_hmax_i16(_mm512_mask_blend_epi16(m_upd, v_neginf, v_cd));
-							__m512i v_th_new = _mm512_set1_epi16((int16_t)(new_best - yDrop));
-							if (_mm512_cmplt_epi16_mask(v_c, v_th_new) != 0u) ok_vec = 0;
+							if (_mm512_cmplt_epi16_mask(v_c, _mm512_set1_epi16((int16_t)(new_best - yDrop))) != 0u)
+								ok_vec = 0;
 						}
 						if (__builtin_expect(ok_vec, 1)) {
 							if (m_upd != 0u) {
@@ -3928,7 +4032,6 @@ static score ydrop_one_sided_align
 							__m512i v_copen   = _mm512_subs_epi16(v_cd, v_gapOE);
 							__m512i v_dmE     = _mm512_subs_epi16(v_d, v_gapE);
 							__m512i v_imE     = _mm512_subs_epi16(v_i, v_gapE);
-
 							__mmask32 m_dext  = _mm512_cmpge_epi16_mask(v_dmE, v_copen);
 							__mmask32 m_iext  = _mm512_cmpge_epi16_mask(v_imE, v_copen);
 							__m512i v_dd_B    = _mm512_max_epi16(v_copen, v_dmE);
@@ -3945,105 +4048,23 @@ static score ydrop_one_sided_align
 							q += 32u; tbp += 32u; col += 32u;
 							continue;
 						}
-					} else if (m_best == 0u && m_pruned == 0xFFFFFFFFu) {
-						// ALL 32 cells pruned!
-						_mm512_storeu_si512((void *)(curCC + q), v_neginf);
-						_mm512_storeu_si512((void *)(curDD + q), v_neginf);
-						_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
-						v_iin_u = _mm512_setzero_si512();
-						q += 32u; tbp += 32u; col += 32u;
-						continue;
-					} else if (m_best == 0u) {
-						// Contiguous surviving interval [a..b] (handles left-pruned, right-pruned, or both!): 100% pure AVX-512BW!
-						uint32_t surv = ~(uint32_t)m_pruned;
-						uint32_t s_low = surv & (0u - surv);
-						if (((surv + s_low) & surv) == 0u) {
-							// If lane 0 was pruned (a > 0), incoming v_iin_u was killed before lane a; v_u[0..a-1]==0 already!
-							__m512i v_i_eff = (surv & 1u) ? v_i : _mm512_add_epi16(_mm512_subs_epu16(v_u_prev, v_km1_E), v_neginf);
-							__m512i v_di_e  = _mm512_max_epi16(v_d, v_i_eff);
-							__m512i v_c_e   = _mm512_max_epi16(v_cd, v_di_e);
-							__mmask32 m_gap   = _mm512_cmpgt_epi16_mask(v_di_e, v_cd);
-							__mmask32 m_dgei  = _mm512_cmpge_epi16_mask(v_d, v_i_eff);
-							__m512i v_copen   = _mm512_subs_epi16(v_cd, v_gapOE);
-							__m512i v_dmE     = _mm512_subs_epi16(v_d, v_gapE);
-							__m512i v_imE     = _mm512_subs_epi16(v_i_eff, v_gapE);
-
-							__mmask32 m_dext  = _mm512_cmpge_epi16_mask(v_dmE, v_copen);
-							__mmask32 m_iext  = _mm512_cmpge_epi16_mask(v_imE, v_copen);
-							__m512i v_dd_B    = _mm512_max_epi16(v_copen, v_dmE);
-							__m512i v_lnk_B   = _mm512_or_si512(_mm512_maskz_mov_epi16(m_dext, v_dExt),
-							                                    _mm512_maskz_mov_epi16(m_iext, v_iExt));
-							__m512i v_lnk_A   = _mm512_mask_blend_epi16(m_dgei, v_cFromI_all, v_cFromD_all);
-							__m512i v_dd_out  = _mm512_mask_blend_epi16(m_gap, v_dd_B, v_dmE);
-							__m512i v_lnk_out = _mm512_mask_blend_epi16(m_gap, v_lnk_B, v_lnk_A);
-
-							__mmask32 ms = (__mmask32)surv;
-							_mm512_storeu_si512((void *)(curCC + q), _mm512_mask_blend_epi16(ms, v_neginf, v_c_e));
-							_mm512_storeu_si512((void *)(curDD + q), _mm512_mask_blend_epi16(ms, v_neginf, v_dd_out));
-							_mm256_storeu_si256((__m256i *)tbp, _mm512_cvtepi16_epi8(_mm512_maskz_mov_epi16(ms, v_lnk_out)));
-
-							if (surv & 0x80000000u) {
-								v_iin_u = (surv & 1u) ? v_iin_u_next : _mm512_subs_epu16(v_u31, v_31E);
-							} else {
-								v_iin_u = _mm512_setzero_si512();
-							}
-							npCol = col + (31u - (u32)__builtin_clz(surv));
-							q += 32u; tbp += 32u; col += 32u;
-							continue;
-						}
 					}
 
-					// Rare fallback: internal pruned island OR peak+prune in same 32-cell block -> exact scalar
+					// Ultra-rare (<0.001%): m_best!=0 AND m_pruned!=0 in same 32-cell block -> out-of-line exact scalar
 					i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_iin_u), 0));
-					int32_t c_sc = clamp16((int32_t)prevCC[p - 1] + sub[B[col]]);
-					for (u32 k = 0; k < 32u; k++) {
-						u32 ck = col + k;
-						u32 pk = p + k;
-						int32_t d = (int32_t)prevDD[pk];
-						int32_t c = c_sc;
-						int32_t thresh = bestRel - yDrop;
-						if ((d > c) || (i_cur > c)) {
-							if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
-							else            { c = i_cur; link = cFromI | iExtend | dExtend; }
-							if (c < thresh) {
-								c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-								i_cur = (int32_t)NEG_INF_16;
-								curDD[q] = curCC[q] = NEG_INF_16;
-								q++; *(tbp++) = 0;
-								continue;
-							}
-							i_cur = clamp16(i_cur - gapE);
-							curDD[q] = clamp16(d - gapE);
-						} else {
-							if (c < thresh) {
-								c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-								i_cur = (int32_t)NEG_INF_16;
-								curDD[q] = curCC[q] = NEG_INF_16;
-								q++; *(tbp++) = 0;
-								continue;
-							}
-							if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = ck; endIsBoundary = false; }
-							int32_t cOpen = c - gapOE;
-							d = clamp16(d - gapE);
-							if (cOpen > d) { curDD[q] = clamp16(cOpen); link = cFromC; }
-							else           { curDD[q] = (int16_t)d;     link = cFromC | dExtend; }
-							i_cur = clamp16(i_cur - gapE);
-							if (cOpen > i_cur) i_cur = clamp16(cOpen);
-							else               link |= iExtend;
-						}
-						npCol = ck;
-						curCC[q] = (int16_t)c;
-						q++;
-						c_sc = clamp16((int32_t)prevCC[pk] + sub[B[ck + 1]]);
-						*(tbp++) = link;
-					}
-					col += 32u;
+					i_cur = dp_scalar_block_fallback(
+						prevCC, prevDD, curCC + q, curDD + q,
+						dpMask, maskTag, 0, B, sub, tbp,
+						col, prevLY, 32u, gapE, gapOE, yDrop,
+						baseScore, &bestRel, &bestScore,
+						row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+					q += 32u; tbp += 32u; col += 32u;
 					v_best   = _mm512_set1_epi16((int16_t)bestRel);
 					v_thresh = _mm512_set1_epi16((int16_t)(bestRel - yDrop));
 					v_iin_u  = _mm512_set1_epi16((int16_t)to_biased_u16(i_cur));
 				}
 
-				// --- Phase C: Vectorized masked tail (1..31 remaining columns)! ---
+				// --- Phase C: Vectorized masked tail (1..31 columns, INCLUDING Segmented Kogge-Stone!) ---
 				u32 rem = colEnd - col;
 				if (rem > 0u) {
 					u32 p = col - prevLY;
@@ -4063,8 +4084,8 @@ static score ydrop_one_sided_align
 						__m512i v_d   = _mm512_mask_loadu_epi16(v_neginf, rm, (const void *)(prevDD + p));
 
 						__mmask32 m_cand = rm & _mm512_cmpge_epi16_mask(v_cd, v_d) & _mm512_cmpge_epi16_mask(v_cd, v_thresh);
-						__m512i v_u = _mm512_maskz_add_epi16(m_cand, v_cd, v_bias_oe_kE);
-						v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 2));
+						__m512i v_u0 = _mm512_maskz_add_epi16(m_cand, v_cd, v_bias_oe_kE);
+						__m512i v_u  = _mm512_max_epu16(v_u0, _mm512_bslli_epi128(v_u0, 2));
 						v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 4));
 						v_u = _mm512_max_epu16(v_u, _mm512_bslli_epi128(v_u, 8));
 						v_u = _mm512_max_epu16(v_u, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_u));
@@ -4131,12 +4152,39 @@ static score ydrop_one_sided_align
 								i_cur = (int32_t)NEG_INF_16;
 								q += rem; tbp += rem; col += rem;
 								handled = 1;
-							} else if ((surv & (surv + 1u)) == 0u) {
-								__mmask32 m_gap   = _mm512_cmpgt_epi16_mask(v_di, v_cd);
-								__mmask32 m_dgei  = _mm512_cmpge_epi16_mask(v_d, v_i);
+							} else {
+								uint32_t s_low = surv & (0u - surv);
+								__m512i v_i_eff, v_u_seg;
+								if (((surv + s_low) & surv) == 0u) {
+									v_u_seg = v_u;
+									v_i_eff = (surv & 1u) ? v_i : _mm512_add_epi16(_mm512_subs_epu16(v_u_prev, v_km1_E), v_neginf);
+								} else {
+									uint32_t s1  = surv;
+									uint32_t s2  = s1 & (s1 << 1);
+									uint32_t s4  = s2 & (s2 << 2);
+									uint32_t s8  = s4 & (s4 << 4);
+									uint32_t s16 = s8 & (s8 << 8);
+									v_u_seg = _mm512_maskz_mov_epi16((__mmask32)s1, v_u0);
+									v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s1,  v_u_seg, _mm512_maskz_permutexvar_epi16(0xFFFFFFFEu, v_idx_sh1, v_u_seg));
+									v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s2,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 15));
+									v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s4,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 14));
+									v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s8,  v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero, 12));
+									v_u_seg = _mm512_mask_max_epu16(v_u_seg, (__mmask32)s16, v_u_seg, _mm512_alignr_epi32(v_u_seg, v_zero,  8));
+
+									__m512i v_up = _mm512_maskz_permutexvar_epi16(0xFFFFFFFEu, v_idx_sh1, v_u_seg);
+									__m512i v_iu = _mm512_subs_epu16(v_up, v_km1_E);
+									uint32_t pm  = (uint32_t)m_pruned;
+									uint32_t pre = (pm & (0u - pm)) - 1u;
+									if (pre) v_iu = _mm512_mask_max_epu16(v_iu, (__mmask32)pre, v_iu, _mm512_subs_epu16(v_iin_u, v_kE));
+									v_i_eff = _mm512_add_epi16(v_iu, v_neginf);
+								}
+								__m512i v_di_e    = _mm512_max_epi16(v_d, v_i_eff);
+								__m512i v_c_e     = _mm512_max_epi16(v_cd, v_di_e);
+								__mmask32 m_gap   = _mm512_cmpgt_epi16_mask(v_di_e, v_cd);
+								__mmask32 m_dgei  = _mm512_cmpge_epi16_mask(v_d, v_i_eff);
 								__m512i v_copen   = _mm512_subs_epi16(v_cd, v_gapOE);
 								__m512i v_dmE     = _mm512_subs_epi16(v_d, v_gapE);
-								__m512i v_imE     = _mm512_subs_epi16(v_i, v_gapE);
+								__m512i v_imE     = _mm512_subs_epi16(v_i_eff, v_gapE);
 								__mmask32 m_dext  = _mm512_cmpge_epi16_mask(v_dmE, v_copen);
 								__mmask32 m_iext  = _mm512_cmpge_epi16_mask(v_imE, v_copen);
 								__m512i v_dd_B    = _mm512_max_epi16(v_copen, v_dmE);
@@ -4147,11 +4195,17 @@ static score ydrop_one_sided_align
 								__m512i v_lnk_out = _mm512_mask_blend_epi16(m_gap, v_lnk_B, v_lnk_A);
 								__mmask32 ms = (__mmask32)surv;
 
-								_mm512_mask_storeu_epi16((void *)(curCC + q), rm, _mm512_mask_blend_epi16(ms, v_neginf, v_c));
+								_mm512_mask_storeu_epi16((void *)(curCC + q), rm, _mm512_mask_blend_epi16(ms, v_neginf, v_c_e));
 								_mm512_mask_storeu_epi16((void *)(curDD + q), rm, _mm512_mask_blend_epi16(ms, v_neginf, v_dd_out));
 								_mm256_mask_storeu_epi8((void *)tbp, rm, _mm512_cvtepi16_epi8(_mm512_maskz_mov_epi16(ms, v_lnk_out)));
 
-								i_cur = (int32_t)NEG_INF_16;
+								if (surv & (1u << (rem - 1u))) {
+									__m512i v_ie = _mm512_subs_epu16(v_u_seg, v_kE);
+									__m512i v_sel = _mm512_permutexvar_epi16(_mm512_set1_epi16((int16_t)(rem - 1u)), v_ie);
+									i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_sel), 0));
+								} else {
+									i_cur = (int32_t)NEG_INF_16;
+								}
 								npCol = col + (31u - (u32)__builtin_clz(surv));
 								q += rem; tbp += rem; col += rem;
 								handled = 1;
@@ -4159,109 +4213,29 @@ static score ydrop_one_sided_align
 						}
 					}
 
-					if (!handled) {
+					if (__builtin_expect(!handled, 0)) {
 						i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_iin_u), 0));
-						c_cur = clamp16((int32_t)prevCC[p - 1] + sub[B[col]]);
-						for (; col < colEnd; col++) {
-							u32 pk = col - prevLY;
-							int32_t d = (int32_t)prevDD[pk];
-							int32_t c = c_cur;
-							if (has_active && dpMask[pk] == maskTag) {
-								c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-								i_cur = (int32_t)NEG_INF_16;
-								curDD[q] = curCC[q] = NEG_INF_16;
-								q++; *(tbp++) = 0;
-								continue;
-							}
-							int32_t thresh = bestRel - yDrop;
-							if ((d > c) || (i_cur > c)) {
-								if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
-								else            { c = i_cur; link = cFromI | iExtend | dExtend; }
-								if (c < thresh) {
-									c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-									i_cur = (int32_t)NEG_INF_16;
-									curDD[q] = curCC[q] = NEG_INF_16;
-									q++; *(tbp++) = 0;
-									continue;
-								}
-								i_cur = clamp16(i_cur - gapE);
-								curDD[q] = clamp16(d - gapE);
-							} else {
-								if (c < thresh) {
-									c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-									i_cur = (int32_t)NEG_INF_16;
-									curDD[q] = curCC[q] = NEG_INF_16;
-									q++; *(tbp++) = 0;
-									continue;
-								}
-								if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = false; }
-								int32_t cOpen = c - gapOE;
-								d = clamp16(d - gapE);
-								if (cOpen > d) { curDD[q] = clamp16(cOpen); link = cFromC; }
-								else           { curDD[q] = (int16_t)d;     link = cFromC | dExtend; }
-								i_cur = clamp16(i_cur - gapE);
-								if (cOpen > i_cur) i_cur = clamp16(cOpen);
-								else               link |= iExtend;
-							}
-							npCol = col;
-							curCC[q] = (int16_t)c;
-							q++;
-							c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-							*(tbp++) = link;
-						}
+						i_cur = dp_scalar_block_fallback(
+							prevCC, prevDD, curCC + q, curDD + q,
+							dpMask, maskTag, has_active, B, sub, tbp,
+							col, prevLY, rem, gapE, gapOE, yDrop,
+							baseScore, &bestRel, &bestScore,
+							row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+						q += rem; tbp += rem; col += rem;
 					}
 				} else {
 					i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm512_castsi512_si128(v_iin_u), 0));
 				}
 			}
 			if (__builtin_expect(col < colEnd, 0)) {
-				for (; col < colEnd; col++) {
-					u32 pk = col - prevLY;
-					int32_t d = (int32_t)prevDD[pk];
-					int32_t c = c_cur;
-					if (has_active && dpMask[pk] == maskTag) {
-						c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-						i_cur = (int32_t)NEG_INF_16;
-						curDD[q] = curCC[q] = NEG_INF_16;
-						q++; *(tbp++) = 0;
-						continue;
-					}
-					int32_t thresh = bestRel - yDrop;
-					if ((d > c) || (i_cur > c)) {
-						if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
-						else            { c = i_cur; link = cFromI | iExtend | dExtend; }
-						if (c < thresh) {
-							c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-							i_cur = (int32_t)NEG_INF_16;
-							curDD[q] = curCC[q] = NEG_INF_16;
-							q++; *(tbp++) = 0;
-							continue;
-						}
-						i_cur = clamp16(i_cur - gapE);
-						curDD[q] = clamp16(d - gapE);
-					} else {
-						if (c < thresh) {
-							c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-							i_cur = (int32_t)NEG_INF_16;
-							curDD[q] = curCC[q] = NEG_INF_16;
-							q++; *(tbp++) = 0;
-							continue;
-						}
-						if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = false; }
-						int32_t cOpen = c - gapOE;
-						d = clamp16(d - gapE);
-						if (cOpen > d) { curDD[q] = clamp16(cOpen); link = cFromC; }
-						else           { curDD[q] = (int16_t)d;     link = cFromC | dExtend; }
-						i_cur = clamp16(i_cur - gapE);
-						if (cOpen > i_cur) i_cur = clamp16(cOpen);
-						else               link |= iExtend;
-					}
-					npCol = col;
-					curCC[q] = (int16_t)c;
-					q++;
-					c_cur = clamp16((int32_t)prevCC[pk] + sub[B[col + 1]]);
-					*(tbp++) = link;
-				}
+				i_cur = dp_scalar_block_fallback(
+					prevCC, prevDD, curCC + q, curDD + q,
+					dpMask, maskTag, has_active, B, sub, tbp,
+					col, prevLY, colEnd - col, gapE, gapOE, yDrop,
+					baseScore, &bestRel, &bestScore,
+					row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+				u32 adv = colEnd - col;
+				q += adv; tbp += adv; col = colEnd;
 			}
 		} else {
 			for (; col < colEnd; col++) {

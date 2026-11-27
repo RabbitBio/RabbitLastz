@@ -2,22 +2,37 @@
 
 High-performance AVX-512BW/VBMI + BMI2 + NUMA-aware in-process LASTZ gap-filling engine, maintaining **100% bit-for-bit sorted PAF equivalence** to upstream LASTZ `1.04.61` (`--format=PAF:wfmash --ambiguous=iupac`) and `alnfill`.
 
-## Highlights
+## Highlights (M4D, Intel Xeon Platinum 8373C / `icx` 2024.0 + LTO + PGO)
 
-- **Single-core speedup (`10.17×`)** on 1,003 chicken (`galGal6`) vs turkey (`melGal5`) intervals (`dev_1k`, Xeon Platinum 8373C, `taskset -c 0`): `44.558 s` → **`4.382 s`** (pure compute `9.70×`, `gapped` DP `1.24 G cells/s/core`).
-- **Whole-genome speedup (`25.38×`–`27.45×`)** on all **651,930 intervals** (`1,275,643` alignments, `896.86 MB` PAF):
-  - Upstream `alnfill -t 72` (`.fasta.gz`, `/dev/shm`): **`1,208.42 s`** (`sys = 41,840 s`)
-  - `alnfill_fast -t 72` (`.fasta.gz`): **`56.01 s`** (align `50.27 s`, `sys = 5.04 s`, Peak RSS `8.95 GB`)
-  - `alnfill_fast -t 144` (`.fasta.gz`): **`47.62 s`** (align `41.89 s`, 99.90% load balance, Peak RSS `13.36 GB`)
-  - `alnfill_fast -t 144` (uncompressed `.fa`): **`44.02 s`**
-- **Exact correctness**: 100% matching sorted PAF SHA-256 (`d7be776b950d264b360219cb2bcc3fc3a0df451d79787bce994c9862f14a1628`) across all 651,930 intervals.
+- **Single-core speedup (`13.28×`)** on 1,003 chicken (`galGal6`) vs turkey (`melGal5`) intervals (`dev_1k`, `taskset -c 0`): `44.558 s` → **`3.355 s`** (`seed+xdrop` `14.59×`, `gapped` DP `12.66×` ≈ `1.92 G cells/s/core`).
+- **Whole-genome speedup on 3 avian pairs** (`.fasta.gz` input, dual-socket 72c/144t):
+  - **`galGal6` × `melGal5`** (Turkey, 651,930 intervals, 12,228 T area, 1,275,643 aligns):
+    - Upstream `alnfill -t 72` (`/dev/shm`): **`1,208.42 s`** (`sys = 41,840 s`)
+    - `alnfill_fast -t 72`: **`46.55 s`** (`align = 40.98 s`, `sys = 4.42 s`, **25.96×**, Peak RSS `8.93 GB`)
+    - `alnfill_fast -t 144`: **`40.55 s`** (`align = 34.94 s`, **29.80×**, 99.86% load balance, Peak RSS `13.35 GB`)
+  - **`galGal6` × `Ficedula albicollis`** (`GCA_000247815.2`, 265,977 intervals, 14,966 T area, 654,767 aligns):
+    - `alnfill_fast -t 72`: **`39.11 s`** (`align = 33.84 s`, `sys = 4.57 s`, Peak RSS `8.33 GB`; **17.69×** align speedup vs upstream `-t 72` on uniform 10k)
+    - `alnfill_fast -t 144`: **`34.53 s`** (`align = 29.21 s`, 99.76% load balance, Peak RSS `12.36 GB`)
+  - **`galGal6` × `Passer domesticus`** (`GCA_036417665.1`, 251,257 intervals, 11,586 T area, 526,160 aligns):
+    - `alnfill_fast -t 72`: **`34.12 s`** (`align = 28.10 s`, `sys = 3.76 s`, Peak RSS `8.46 GB`; **10.93×** align speedup vs upstream `-t 72` on uniform 10k)
+    - `alnfill_fast -t 144`: **`30.10 s`** (`align = 24.07 s`, 99.08% load balance, Peak RSS `12.40 GB`)
+- **100% Bit-for-Bit Exactness**: verified identical sorted PAF SHA-256 against unmodified upstream `alnfill` + `lastz 1.04.61` across all 651,930 `melGal5` intervals (`d7be776b...`) plus stratified `5,000`-interval (including top-20 largest ~1 Mb × 1 Mb windows), uniform `10,000`-interval, and 1-core `300`-interval subsets on both `Ficedula albicollis` and `Passer domesticus`.
 
 ## Core Techniques
 
-1. **`ry12` transition-invariant CSR bucketing + L1 512B exact bitmap join** (`fast_engine.c`): decomposes 12of19 (1-transition) into 4,096 L1 buckets, uses 8-ZMM AVX-512 1-transition neighborhood bitmaps (`bm_any[64]`) with zero false positives, and stable LSD radix sort to preserve exact LASTZ hit ordering.
-2. **32-bp `int16` AVX-512BW X-drop with algebraic zero-scan left filter** (`fast_engine.c`): single-cache-line epoch-stamped `diag_tab` + 8-step prefetch + right-first extension + exact upper-bound left rejection (`99.96%` rejected without prefix-max scans).
-3. **32-lane hardware-saturated `int16`/`uint16` AVX-512BW Kogge-Stone DP** (`lz_glue/gapped_extend.c`): Ping-Pong SoA relative scores with periodic rebase, 2-cycle loop-carried horizontal gap dependency, vectorized `active != NULL` / peak-update / contiguous-pruning / masked-tail blocks, and 2 KiB L1 substitution LUT.
-4. **In-process dual-socket NUMA worker pool** (`alnfill_fast.c`): eliminates `fork/exec` and temp files, parallel 2-thread gzip/FASTA loading into contiguous arenas, first-touch 2 MiB huge-page per-NUMA-node clones, LPT descending-area adaptive scheduling, and streaming 1 MiB thread-local output buffers.
+1. **`ry12` transition-invariant CSR bucketing + 6-tier pinned-ZMM & L1 bitmap join** (`fast_engine.c`):
+   - 4,096-bucket `ry12` CSR scatter with `MADV_HUGEPAGE` on `>= 2 MiB` buffers.
+   - 1–6 pinned ZMM registers (`tn <= 192`, covering ~96% of queries) using 3-instruction `vpxor + vpsubw + vptestnmw` (`_mm512_testn_epi16_mask`), 2-query unrolling on `tn <= 32`, and branchless `32 - _lzcnt_u32(xv)` transition-rank extraction.
+   - Compact 8 KiB L1 `uint16_t ag_head16`/`ag_next16` + 512 B exact 8-ZMM `bm_any[64]` + branchless 6-bit high-half mask for `tn > 192`, followed by L1d-resident 8-bit (256-bin) fused single-pass histogram LSD radix sort.
+2. **Pre-shifted `t_cls` + Interleaved Right-32 / Single-Shot Left-64 AVX-512BW X-drop** (`fast_engine.c`):
+   - Pre-shifts `t_cls` by `<< 3` once during `prep`, cutting every 32-bp score index lookup to 1 `vpor` + 1 `vpmovzxbw` + 1 `vpermi2w`.
+   - Interleaves independent 64-bp left bounds (`M_ub_64` and exact `drop_after_seed = S[63] - S[18]`, computed via zero-`PHADDD` dual horizontal sum) into the right-32bp prefix-scan latency shadow, paired with `r_ub = v_m[31] >= v_m[stop_k]` to reject **89.1%** of all seed hits in one shot without `stop_k` shuffle dependencies.
+   - Single-cache-line epoch-stamped `diag_tab` with 12-step lookahead 3-line prefetching.
+3. **32-lane Segmented Kogge-Stone `int16`/`uint16` AVX-512BW Gapped DP** (`lz_glue/gapped_extend.c`):
+   - 5-step Segmented Kogge-Stone prefix-max scan (`s1..s16` bitmask barriers) handles arbitrary non-contiguous pruning patterns in 100% pure AVX-512BW across both main blocks and masked tails, with out-of-line `noinline` scalar fallback keeping all ZMM constants register-resident (zero stack spills).
+   - Ping-Pong SoA relative scores with periodic rebase and 2 KiB L1 substitution LUT.
+4. **In-process dual-socket NUMA worker pool** (`alnfill_fast.c`):
+   - Eliminates `fork/exec` and temp files, parallel 2-thread gzip/FASTA loading into contiguous arenas, first-touch 2 MiB huge-page per-NUMA-node clones, LPT descending-area adaptive scheduling, and streaming 1 MiB thread-local output buffers.
 
 ## Build
 
@@ -35,10 +50,11 @@ make clean && make CC=gcc -j
 For maximum performance on Intel servers (Intel oneAPI `icx` + LTO + PGO):
 ```bash
 source /opt/intel/oneapi/compiler/2024.0/env/vars.sh
-make clean && make CC=icx CFLAGS="-O3 -xHost -flto -qopt-zmm-usage=high -fprofile-instr-generate -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue" LDFLAGS="-O3 -flto -fprofile-instr-generate -lm -lpthread -lz" -j
-LLVM_PROFILE_FILE=p.profraw ./bench_1core dev_1k.pairs.bin /dev/null 0
-llvm-profdata merge -output=p.profdata p.profraw
-make clean && make CC=icx CFLAGS="-O3 -xHost -flto -qopt-zmm-usage=high -fprofile-instr-use=p.profdata -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue" LDFLAGS="-O3 -flto -fprofile-instr-use=p.profdata -lm -lpthread -lz" -j
+BASE="-O3 -xHost -flto -qopt-zmm-usage=high -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue"
+make clean && make CC=icx CFLAGS="$BASE -fprofile-instr-generate=pgo_%p.profraw" LDFLAGS="-O3 -flto -fprofile-instr-generate=pgo_%p.profraw -lm -lpthread -lz" -j
+./bench_1core dev_1k.pairs.bin /dev/null 0
+llvm-profdata merge -output=pgo.profdata pgo_*.profraw
+make clean && make CC=icx CFLAGS="$BASE -fprofile-instr-use=pgo.profdata" LDFLAGS="-O3 -flto -fprofile-instr-use=pgo.profdata -lm -lpthread -lz" -j
 ```
 
 ## Usage
