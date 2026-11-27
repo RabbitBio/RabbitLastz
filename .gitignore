@@ -1,0 +1,12 @@
+# Build artifacts
+*.o
+*.a
+*.so
+*.bak
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+/alnfill_fast
+/fast_lastz
+/bench_1core
