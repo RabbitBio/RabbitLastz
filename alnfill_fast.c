@@ -20,7 +20,7 @@
 #include "fast_engine.h"
 #include "fasta_io.h"
 
-#define ALNFILL_FAST_VERSION "1.1-m5-avx512-numa"
+#define ALNFILL_FAST_VERSION "1.2-m6-avx512-numa"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -173,6 +173,9 @@ static GenomeArena *load_fasta_arena(const char *path) {
 #if defined(__AVX512VBMI2__) && defined(__AVX512BW__)
     const __m512i v_sp = _mm512_set1_epi8(' ');
     const __m512i v_gt = _mm512_set1_epi8('>');
+#elif defined(__AVX2__)
+    const __m256i v_sp256 = _mm256_set1_epi8(' ');
+    const __m256i v_gt256 = _mm256_set1_epi8('>');
 #endif
 
     while (p < end) {
@@ -221,6 +224,33 @@ static GenomeArena *load_fasta_arena(const char *path) {
             g->seq_len += cnt;
             cur_seq_len += cnt;
             p += 64;
+        }
+#elif defined(__AVX2__)
+        while (p + 32 <= end) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)p);
+            uint32_t m_gt = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_gt256));
+            if (__builtin_expect(m_gt != 0u, 0)) break;
+            uint32_t m_ws = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_max_epu8(v, v_sp256), v_sp256));
+            if (m_ws == 0u) {
+                if (__builtin_expect(g->seq_len + 64 > g->seq_cap, 0))
+                    genome_grow_seq(g, g->seq_len + 64);
+                _mm256_storeu_si256((__m256i *)(g->seq_pool + g->seq_len), v);
+                g->seq_len += 32;
+                cur_seq_len += 32;
+                p += 32;
+            } else {
+                uint32_t m_keep = ~m_ws;
+                if (__builtin_expect(g->seq_len + 64 > g->seq_cap, 0))
+                    genome_grow_seq(g, g->seq_len + 64);
+                while (m_keep) {
+                    uint32_t k = (uint32_t)__builtin_ctz(m_keep);
+                    m_keep &= m_keep - 1u;
+                    g->seq_pool[g->seq_len++] = (char)p[k];
+                    cur_seq_len++;
+                }
+                p += 32;
+            }
         }
 #endif
         // Scalar cleanup until next '>' or EOF
@@ -609,14 +639,94 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    const char *paf_path;
+    int         out_fd;
+    size_t      bytes_written;
+    double      elapsed;
+} BackboneCopyArg;
+
+static void *copy_backbone_paf_thread(void *arg) {
+    BackboneCopyArg *ba = (BackboneCopyArg *)arg;
+    double t0 = now_sec();
+    ba->bytes_written = 0;
+
+    int in_fd = open(ba->paf_path, O_RDONLY);
+    if (in_fd < 0) {
+        fprintf(stderr, "[E::alnfill_fast] failed to open backbone PAF %s: %s\n",
+                ba->paf_path, strerror(errno));
+        exit(1);
+    }
+    uint8_t magic[2] = { 0, 0 };
+    ssize_t nr_m = pread(in_fd, magic, 2, 0);
+    struct stat st_in, st_out;
+    int is_gz = (nr_m == 2 && magic[0] == 0x1f && magic[1] == 0x8b);
+
+    if (!is_gz && fstat(in_fd, &st_in) == 0 && S_ISREG(st_in.st_mode)) {
+        size_t rem = (size_t)st_in.st_size;
+        if (fstat(ba->out_fd, &st_out) == 0 && S_ISREG(st_out.st_mode)) {
+            while (rem > 0) {
+                ssize_t cp = copy_file_range(in_fd, NULL, ba->out_fd, NULL, rem, 0);
+                if (cp < 0) {
+                    if (errno == EINTR) continue;
+                    break; // fallback to mmap write below
+                }
+                if (cp == 0) break;
+                ba->bytes_written += (size_t)cp;
+                rem -= (size_t)cp;
+            }
+        }
+        if (rem > 0) {
+            off_t cur_in = (off_t)ba->bytes_written;
+            void *mp = mmap(NULL, (size_t)st_in.st_size, PROT_READ, MAP_PRIVATE, in_fd, 0);
+            if (mp == MAP_FAILED) { perror("mmap backbone PAF"); exit(1); }
+            const char *p = (const char *)mp + cur_in;
+            while (rem > 0) {
+                ssize_t w = write(ba->out_fd, p, rem > (64ULL << 20) ? (64ULL << 20) : rem);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    perror("write backbone PAF");
+                    exit(1);
+                }
+                p += (size_t)w;
+                rem -= (size_t)w;
+                ba->bytes_written += (size_t)w;
+            }
+            munmap(mp, (size_t)st_in.st_size);
+        }
+        close(in_fd);
+    } else {
+        close(in_fd);
+        RawFileBuf rb = fast_read_raw_file(ba->paf_path);
+        const char *p = (const char *)rb.data;
+        size_t rem = rb.len;
+        while (rem > 0) {
+            ssize_t w = write(ba->out_fd, p, rem > (64ULL << 20) ? (64ULL << 20) : rem);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                perror("write backbone PAF");
+                exit(1);
+            }
+            p += (size_t)w;
+            rem -= (size_t)w;
+            ba->bytes_written += (size_t)w;
+        }
+        raw_file_free(&rb);
+    }
+
+    ba->elapsed = now_sec() - t0;
+    return NULL;
+}
+
 static void print_usage(FILE *f) {
     fprintf(f,
         "\nUsage: alnfill_fast [options] ref.fa[.gz] qry.fa[.gz] intervals.txt[.gz]\n"
-        "High-performance in-process AVX-512 + NUMA LASTZ gap-filling engine\n"
+        "High-performance in-process SIMD + NUMA LASTZ gap-filling engine\n"
         "(100%% bit-for-bit exact PAF:wfmash equivalence to upstream alnfill + LASTZ)\n\n"
         "Options:\n"
         "  -t INT        number of worker threads [all online CPUs]\n"
         "  -o FILE       output PAF file [stdout]\n"
+        "  -p FILE       prepend FastGA backbone PAF[.gz] directly into output (zero-copy merge)\n"
         "  -w STR        ignored (in-process, zero temp files; accepted for drop-in compat)\n"
         "  -z STR        ignored (in-process engine; accepted for drop-in compat)\n"
         "  -P            collect and print per-stage timing breakdown\n"
@@ -636,14 +746,21 @@ int main(int argc, char **argv) {
 
     int n_threads = avail_cpus > 0 ? avail_cpus : 1;
     const char *out_path = NULL;
+    const char *backbone_paf = NULL;
     int collect_timing = 0;
     int verbose = 0;
 
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--version") == 0) { puts(ALNFILL_FAST_VERSION); return 0; }
+        if (strcmp(argv[i], "--help") == 0)    { print_usage(stdout); return 0; }
+    }
+
     int opt;
-    while ((opt = getopt(argc, argv, "t:o:w:z:v:PVh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:o:p:w:z:v:PVh")) != -1) {
         switch (opt) {
             case 't': n_threads = atoi(optarg); break;
             case 'o': out_path = optarg; break;
+            case 'p': backbone_paf = optarg; break;
             case 'w': break;
             case 'z': break;
             case 'v': verbose = atoi(optarg); break;
@@ -682,13 +799,17 @@ int main(int argc, char **argv) {
         pthread_setaffinity_np(pthread_self(), sizeof(cs0), &cs0);
     }
 
-    // 1. Parallel 2-thread libdeflate + AVX-512VBMI2 FASTA loading!
+    // 1. Parallel 2-thread libdeflate + SIMD FASTA loading (+ concurrent zero-copy backbone PAF merge if -p)!
     double t_load0 = now_sec();
     LoadArg la_t = { ref_path, NULL, 0.0 };
     LoadArg la_q = { qry_path, NULL, 0.0 };
-    pthread_t th_t, th_q;
+    BackboneCopyArg ba_paf = { backbone_paf, out_fd, 0, 0.0 };
+    pthread_t th_t, th_q, th_paf;
     pthread_create(&th_t, NULL, load_fasta_thread, &la_t);
     pthread_create(&th_q, NULL, load_fasta_thread, &la_q);
+    if (backbone_paf) {
+        pthread_create(&th_paf, NULL, copy_backbone_paf_thread, &ba_paf);
+    }
     pthread_join(th_t, NULL);
     pthread_join(th_q, NULL);
     GenomeArena *tdict = la_t.out;
@@ -703,6 +824,12 @@ int main(int argc, char **argv) {
         qsort(intervals, n_intervals, sizeof(Interval), cmp_interval_desc);
     }
     double t_load_iv = now_sec() - t_iv0;
+
+    if (backbone_paf) {
+        pthread_join(th_paf, NULL);
+        fprintf(stderr, "[M::alnfill_fast] merged backbone PAF %s (%.2f MB in %.2fs)\n",
+                backbone_paf, ba_paf.bytes_written / 1e6, ba_paf.elapsed);
+    }
 
     fprintf(stderr, "[M::alnfill_fast] loaded ref=%u seqs (%.2f MB, %.2fs), qry=%u seqs (%.2f MB, %.2fs) in %.2fs wall; intervals=%zu (%.2fs)\n",
             tdict->n_seqs, tdict->seq_len / 1e6, la_t.elapsed,

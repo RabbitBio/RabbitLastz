@@ -634,6 +634,11 @@ static int       name_spec_is_quantum    (char* spec);
 static void      lastz_zero_stats        (void);
 static void      lastz_show_stats_before (FILE* f);
 static void      lastz_show_stats        (FILE* f);
+static int       run_parallel_both_strands
+                                         (seq* target, u8* targetRev,
+                                          postable* targPositions, seq* query,
+                                          u32 coverageLimit, hitprocessor hitProc,
+                                          void* voidHitProcInfo, tback* traceback);
 
 //----------
 //
@@ -1604,6 +1609,34 @@ next_target:
 			gappilyInfo->seq2 = currParams->seq2;
 			gappilyInfo->rev2 = currParams->rev2;
 			gappilyInfo->alignmentHashesSeen = 0;
+			}
+
+		if ((fast_lastz_cli_get_threads() >= 2)
+		 && (currParams->whichStrand > 0)
+		 && (!collectHspsFromBoth)
+		 && (!applyChore)
+		 && (targCensus == NULL)
+		 && (!currParams->hspImmediate)
+		 && (currParams->gappedExtend)
+		 && (targetRev != NULL)
+		 && (currParams->numBestHsps == 0)
+		 && (currParams->maxPairedBases == 0)
+		 && (currParams->maxPairedDepth <= 0.0)
+		 && (currParams->innerThreshold <= 0)
+		 && (query->partition.p == NULL)
+		 && (query->vq == NULL)
+		 && (statsF == NULL)
+		 && (!dbgShowAnchors)
+		 && (dbgShowHspCountsMin == (u32)-1)
+		 && (!dbgSortAnchorsByDiag)
+		 && (!dbgDumpQuerySequence2)
+		 && (currParams->verbosity == 0))
+			{
+			if (run_parallel_both_strands (target, targetRev, targPositions, query,
+			                               coverageLimit, hitProc, voidHitProcInfo,
+			                               traceback))
+				goto minus_strand_finished;
+			goto cleanup_query;
 			}
 
 		abortQuery = !start_one_strand (target, targPositions, query,
@@ -3278,7 +3311,207 @@ exit:
 #endif // snoopAlignList
 
 
-//--- finish_one_strand--
+//--- parallel two-strand helper & finish_one_strand--
+
+typedef struct
+	{
+	seq*		target;
+	u8*			targetRev;
+	seq*		query;
+	u8*			queryRev;
+	int			inhibitTrivial;
+	scoreset*	scoring;
+	segtable*	anchors;
+	int			allBounds;
+	score		yDrop;
+	int			trimToPeak;
+	sthresh		gappedThreshold;
+	alignel*	outAlignList;
+	} ParallelStrandGeArg;
+
+static void* parallel_strand_ge_worker (void* _arg)
+	{
+	ParallelStrandGeArg* a = (ParallelStrandGeArg*) _arg;
+	a->outAlignList = fast_lastz_cli_gapped_extend_mt
+	                    (a->target, a->targetRev, a->query, a->queryRev,
+	                     a->inhibitTrivial, a->scoring, a->anchors, NULL,
+	                     a->allBounds, a->yDrop, a->trimToPeak,
+	                     a->gappedThreshold, 0, false, false);
+	return NULL;
+	}
+
+static void filter_and_emit_align_list (seq* target, seq* query, alignel* alignList)
+	{
+	if (alignList == NULL) return;
+
+	if ((currParams->minIdentity > 0) || (currParams->maxIdentity < 1))
+		alignList = filter_aligns_by_identity
+		              (target, query, alignList,
+		               currParams->minIdentity, currParams->maxIdentity);
+
+	if ((currParams->minCoverage > 0) || (currParams->maxCoverage < 1))
+		alignList = filter_aligns_by_coverage
+		              (target, query, alignList,
+		               currParams->minCoverage, currParams->maxCoverage);
+
+	if ((currParams->minContinuity > 0) || (currParams->maxContinuity < 1))
+		alignList = filter_aligns_by_continuity
+		              (alignList,
+		               currParams->minContinuity, currParams->maxContinuity);
+
+	if (currParams->minMatchCount > 0)
+		alignList = filter_aligns_by_match_count
+		              (target, query, alignList, currParams->minMatchCount);
+
+	if (currParams->maxMismatchCount >= 0)
+		alignList = filter_aligns_by_mismatch_count
+		              (target, query, alignList, currParams->maxMismatchCount);
+
+	if (currParams->maxSeparateGapsCount >= 0)
+		alignList = filter_aligns_by_num_gaps
+		              (alignList, currParams->maxSeparateGapsCount);
+
+	if (currParams->maxGapColumnsCount >= 0)
+		alignList = filter_aligns_by_num_gap_columns
+		              (alignList, currParams->maxGapColumnsCount);
+
+	if (alignList != NULL)
+		{
+		if (currParams->mirrorGapped)
+			alignList = mirror_alignments (alignList);
+		if (currParams->deGapifyOutput) print_align_list_segments (alignList);
+		                           else print_align_list          (alignList);
+		fflush (currParams->outputFile);
+		free_align_list (alignList);
+		}
+	}
+
+static int run_parallel_both_strands
+   (seq*			target,
+	u8*				targetRev,
+	postable*		targPositions,
+	seq*			query,
+	u32				coverageLimit,
+	hitprocessor	hitProc,
+	void*			voidHitProcInfo,
+	tback*			traceback)
+	{
+	segtable*			anchors_plus = NULL;
+	seq					query_plus;
+	u8*					queryRev_plus  = NULL;
+	u8*					queryRev_minus = NULL;
+	alignel*			alignList_minus = NULL;
+	ParallelStrandGeArg	ge_plus;
+	pthread_t			th_plus;
+	int					spawned_plus = false;
+
+	// 1. Search + strand (uses multi-threaded CSR engine internally)
+	if (!start_one_strand (target, targPositions, query, true, 0, hitProc, voidHitProcInfo))
+		return false;
+
+	if ((anchors != NULL) && (currParams->mergeAnchors))
+		merge_segments (anchors);
+	if ((anchors != NULL) && (!anchors->haveScores))
+		score_segments (anchors, target, query, currParams->maskedScoring);
+	if ((anchors != NULL) && (currParams->chain))
+		{
+		try_reduce_to_chain (target, query, anchors, currParams->chainDiag,
+		                     currParams->chainAnti, chainScale, chain_connect_penalty);
+		sort_segments (anchors, qSegmentsByPos1);
+		}
+	if ((anchors != NULL) && (anchors->len > 0))
+		reduce_to_points (target, query, currParams->scoring, anchors);
+
+	memset (&ge_plus, 0, sizeof(ge_plus));
+	query_plus = *query;
+	query_plus.v = (u8*) malloc_or_die ("parallel query_plus", query->len + 1);
+	memcpy (query_plus.v, query->v, query->len + 1);
+
+	if ((anchors != NULL) && (anchors->len > 0))
+		{
+		anchors_plus  = anchors;
+		anchors       = new_segment_table (numDefaultAnchors, coverageLimit);
+		queryRev_plus = (u8*) copy_reverse_of_string ((char*) query_plus.v, query_plus.len);
+
+		ge_plus.target          = target;
+		ge_plus.targetRev       = targetRev;
+		ge_plus.query           = &query_plus;
+		ge_plus.queryRev        = queryRev_plus;
+		ge_plus.inhibitTrivial  = currParams->inhibitTrivial;
+		ge_plus.scoring         = currParams->scoring;
+		ge_plus.anchors         = anchors_plus;
+		ge_plus.allBounds       = currParams->gappedAllBounds;
+		ge_plus.yDrop           = currParams->yDrop;
+		ge_plus.trimToPeak      = (currParams->yDropUntrimmed == false);
+		ge_plus.gappedThreshold = currParams->gappedThreshold;
+		ge_plus.outAlignList    = NULL;
+
+		pthread_create (&th_plus, NULL, parallel_strand_ge_worker, &ge_plus);
+		spawned_plus = true;
+		}
+
+	// 2. Simultaneously reverse-complement query and run - strand search + gapped_extend
+	rev_comp_sequence (query, currParams->scoring->qToComplement);
+	if (!start_one_strand (target, targPositions, query, true, 0, hitProc, voidHitProcInfo))
+		{
+		if (spawned_plus)
+			{
+			pthread_join (th_plus, NULL);
+			if (ge_plus.outAlignList != NULL) free_align_list (ge_plus.outAlignList);
+			}
+		if (queryRev_plus != NULL) free_if_valid ("queryRev_plus", queryRev_plus);
+		free_if_valid ("parallel query_plus", query_plus.v);
+		if (anchors_plus != NULL) free_segment_table (anchors_plus);
+		return false;
+		}
+
+	if ((anchors != NULL) && (currParams->mergeAnchors))
+		merge_segments (anchors);
+	if ((anchors != NULL) && (!anchors->haveScores))
+		score_segments (anchors, target, query, currParams->maskedScoring);
+	if ((anchors != NULL) && (currParams->chain))
+		{
+		try_reduce_to_chain (target, query, anchors, currParams->chainDiag,
+		                     currParams->chainAnti, chainScale, chain_connect_penalty);
+		sort_segments (anchors, qSegmentsByPos1);
+		}
+	if ((anchors != NULL) && (anchors->len > 0))
+		{
+		reduce_to_points (target, query, currParams->scoring, anchors);
+		queryRev_minus = (u8*) copy_reverse_of_string ((char*) query->v, query->len);
+		alignList_minus = fast_lastz_cli_gapped_extend_mt
+		                    (target, targetRev, query, queryRev_minus,
+		                     currParams->inhibitTrivial, currParams->scoring,
+		                     anchors, traceback, currParams->gappedAllBounds,
+		                     currParams->yDrop, (currParams->yDropUntrimmed == false),
+		                     currParams->gappedThreshold, 0, false, false);
+		}
+
+	if (spawned_plus)
+		pthread_join (th_plus, NULL);
+
+	// 3. Emit + strand alignments first, then - strand alignments (100% deterministic order!)
+	{
+	u8* minus_v   = query->v;
+	int minus_rcf = query->revCompFlags;
+
+	query->v            = query_plus.v;
+	query->revCompFlags = query_plus.revCompFlags;
+	init_output_for_strand ();
+	filter_and_emit_align_list (target, query, ge_plus.outAlignList);
+
+	query->v            = minus_v;
+	query->revCompFlags = minus_rcf;
+	init_output_for_strand ();
+	filter_and_emit_align_list (target, query, alignList_minus);
+	}
+
+	if (queryRev_plus  != NULL) free_if_valid ("queryRev_plus",  queryRev_plus);
+	if (queryRev_minus != NULL) free_if_valid ("queryRev_minus", queryRev_minus);
+	free_if_valid ("parallel query_plus", query_plus.v);
+	if (anchors_plus != NULL) free_segment_table (anchors_plus);
+	return true;
+	}
 
 void finish_one_strand
    (seq*			target,
@@ -3437,7 +3670,8 @@ void finish_one_strand
 		else if (currParams->maxPairedDepth > 0.0)
 			maxPairedBases = (u64) ceil (currParams->maxPairedDepth * query->len);
 
-		alignList = gapped_extend (target, targetRev, query, queryRev,
+		alignList = fast_lastz_cli_gapped_extend_mt
+		                          (target, targetRev, query, queryRev,
 		                           currParams->inhibitTrivial,
 		                           currParams->scoring,
 		                           anchors, traceback,
@@ -4501,6 +4735,7 @@ static void usage (void)
 
 	fprintf (helpout, "  --step=<length>        set step length (default is %u)\n",
 	         defaultParams.step);
+	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -4619,6 +4854,7 @@ static void all_options (void)
 
 	fprintf (helpout, "  --step=<length>        set step length (default is %u)\n",
 	         defaultParams.step);
+	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -5755,6 +5991,40 @@ static void parse_options_loop
 
 		if (strcmp (arg, "--rawhits") == 0)
 			{ lzParams->noHitFiltering = true;  goto next_arg; }
+
+		// --threads=<count> or -t <count> or -t<count>
+
+		if ((strcmp_prefix (arg, "--threads=") == 0)
+		 || (strcmp_prefix (arg, "--thread=")  == 0)
+		 || (strcmp_prefix (arg, "-t=")        == 0))
+			{
+			tempInt = string_to_int (argStr);
+			if (tempInt <= 0)
+				suicidef ("--threads must be positive");
+			fast_lastz_cli_set_threads (tempInt);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "-t") == 0)
+			{
+			if (argc < 2)
+				chastise ("-t requires a positive thread count\n");
+			argv++;  argc--;
+			tempInt = string_to_int (argv[0]);
+			if (tempInt <= 0)
+				suicidef ("-t must be positive");
+			fast_lastz_cli_set_threads (tempInt);
+			goto next_arg_erase;
+			}
+
+		if ((arg[0] == '-') && (arg[1] == 't') && isdigit ((unsigned char) arg[2]))
+			{
+			tempInt = string_to_int (arg + 2);
+			if (tempInt <= 0)
+				suicidef ("-t must be positive");
+			fast_lastz_cli_set_threads (tempInt);
+			goto next_arg_erase;
+			}
 
 		// --step=<length> or Z=<length>
 

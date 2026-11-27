@@ -67,7 +67,7 @@
 
 #define  sequences_owner		// (make this the owner of its globals)
 #include "sequences.h"			// interface to this module
-#ifdef __AVX512VBMI__
+#if defined(__AVX512VBMI__) || defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -2190,6 +2190,170 @@ static void load_fasta_sequence
 	          else parse_fasta_header (_seq);
 
 	debugFastaFile_2;
+
+	//////////
+	// fast single-pass buffered/SIMD FASTA loader for common un-sliced DNA sequences
+	//////////
+
+	if ((keeper)
+	 && (_seq->pendingLen == 0)
+	 && (_seq->separatorCh == 0)
+	 && (_seq->startLimit == 0)
+	 && (_seq->endLimit == 0)
+	 && (!_seq->needsVq))
+		{
+		char	lbuf[65536];
+		unspos	count = 0;
+		int		atBol = true;
+		int		allowAmbi = _seq->allowAmbiDNA;
+		int		badCh = 0;
+
+		while (true)
+			{
+			int c0 = getc (_seq->f);
+			if (c0 == EOF)
+				{
+				if (ferror (_seq->f))
+					suicidef ("problem reading %s", sequence_filename(_seq));
+				break;
+				}
+			if (atBol && c0 == '>')
+				{
+				ungetc ('>', _seq->f);
+				break;
+				}
+			if (c0 == '\n' || c0 == '\r')
+				{ atBol = true;  continue; }
+
+			lbuf[0] = (char) c0;
+			if (fgets (lbuf + 1, (int)(sizeof(lbuf) - 1), _seq->f) == NULL)
+				{
+				if (ferror (_seq->f))
+					suicidef ("problem reading %s", sequence_filename(_seq));
+				lbuf[1] = 0;
+				}
+			size_t n = strlen (lbuf);
+			atBol = (n > 0 && (lbuf[n - 1] == '\n' || lbuf[n - 1] == '\r'));
+
+			if (_seq->size < _seq->len + (unspos)n + 66)
+				{
+				if (_seq->len > maxSequenceLen - (unspos)n)
+					{
+					// fall back to exact char-by-char check near 2G limit
+					}
+				else
+					{
+					unspos grow = _seq->len + (unspos)n + (_seq->len >> 1) + 65536;
+					if (grow > maxSequenceLen) grow = maxSequenceLen;
+					sequence_long_enough (_seq, grow, false);
+					}
+				}
+
+			size_t idx = 0;
+			u8* dst = _seq->v + _seq->len;
+			unspos added = 0;
+
+#if defined(__AVX512VBMI2__) && defined(__AVX512VBMI__) && defined(__AVX512BW__)
+			if (n >= 64 && _seq->size >= _seq->len + (unspos)n + 66)
+				{
+				// Build 128-byte validity LUT once: 1 = keep nucleotide, 2 = whitespace/skip, 0 = bad/check
+				static const uint8_t lut_noambi[128] __attribute__((aligned(64))) = {
+					0,0,0,0,0,0,0,0, 0,2,2,2,2,2,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+					2,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 2,2,2,2,2,2,2,2, 2,2,0,0,0,0,0,0,
+					0,1,0,1,0,0,0,1, 0,0,0,0,0,0,1,0, 0,0,0,0,1,0,0,0, 1,0,0,0,0,0,0,0,
+					0,1,0,1,0,0,0,1, 0,0,0,0,0,0,1,0, 0,0,0,0,1,0,0,0, 1,0,0,0,0,0,0,0
+				};
+				static const uint8_t lut_ambi[128] __attribute__((aligned(64))) = {
+					0,0,0,0,0,0,0,0, 0,2,2,2,2,2,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
+					2,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 2,2,2,2,2,2,2,2, 2,2,0,0,0,0,0,0,
+					0,1,1,1,1,0,0,1, 1,0,0,1,0,1,1,0, 0,0,1,1,1,0,1,1, 1,1,0,0,0,0,0,0,
+					0,1,1,1,1,0,0,1, 1,0,0,1,0,1,1,0, 0,0,1,1,1,0,1,1, 1,1,0,0,0,0,0,0
+				};
+				const uint8_t* lp = allowAmbi ? lut_ambi : lut_noambi;
+				const __m512i v_l0  = _mm512_load_si512 ((const void*)(lp +  0));
+				const __m512i v_l1  = _mm512_load_si512 ((const void*)(lp + 64));
+				const __m512i v_one = _mm512_set1_epi8 (1);
+				const __m512i v_z   = _mm512_setzero_si512 ();
+				for ( ; idx + 64 <= n ; idx += 64)
+					{
+					__m512i vin = _mm512_loadu_si512 ((const void*)(lbuf + idx));
+					__m512i vcl = _mm512_permutex2var_epi8 (v_l0, vin, v_l1);
+					__mmask64 mbad = _mm512_cmpeq_epi8_mask (vcl, v_z) | (__mmask64)_mm512_movepi8_mask (vin);
+					if (__builtin_expect (mbad != 0ULL, 0))
+						break;
+					__mmask64 mkeep = _mm512_cmpeq_epi8_mask (vcl, v_one);
+					uint32_t kcnt = (uint32_t)_mm_popcnt_u64 ((uint64_t)mkeep);
+					_mm512_mask_compressstoreu_epi8 ((void*)(dst + added), mkeep, vin);
+					added += kcnt;
+					}
+				}
+#endif
+			for ( ; idx < n ; idx++)
+				{
+				u8 uch = (u8) lbuf[idx];
+				if (uch <= ' ' || (uch >= '0' && uch <= '9'))
+					{
+					// check exact whitespace/digit rule matching skip_seq_whitespace
+					if (isspace(uch) || isdigit(uch)) continue;
+					}
+				switch (char_to_fasta_type[uch])
+					{
+					case _nucleotide:
+						break;
+					case _ambiguous:
+						if (!allowAmbi) { badCh = uch;  goto fast_bad_char; }
+						break;
+					case _newline:
+						continue;
+					case _bad:
+					default:
+						badCh = uch;
+						goto fast_bad_char;
+					}
+				if (_seq->len + added > maxSequenceLen - 1)
+					suicidef ("in parse_fasta, sequence length " unsposFmt "+1 exceeds maximum (" unsposFmt ")",
+					          _seq->len + added, maxSequenceLen);
+				if (_seq->size < _seq->len + added + 2)
+					{
+					_seq->len += added;
+					count += added;
+					added = 0;
+					sequence_long_enough (_seq, _seq->len + 1, true);
+					dst = _seq->v + _seq->len;
+					}
+				dst[added++] = uch;
+				}
+			_seq->len += added;
+			count += added;
+			}
+
+		if (_seq->v == NULL)
+			sequence_long_enough (_seq, _seq->len + 1, true);
+		_seq->v[_seq->len] = 0;
+		_seq->trueLen += count;
+		_seq->startLoc = 1;
+		if (count == 0)
+			{
+			if (_seq->header == NULL)
+				fprintf (stderr, "WARNING. %s contains an empty sequence\n", sequence_filename(_seq));
+			else
+				fprintf (stderr, "WARNING. %s contains an empty sequence:\n%s\n", sequence_filename(_seq), _seq->header);
+			}
+		return;
+
+	fast_bad_char:
+		{
+		char* desc = char_to_description (badCh);
+		if ((_seq->header == NULL) || (_seq->header[0] == 0))
+			suicidef ("bad fasta character in %s (%s)\n"
+			          "remove or replace non-ACGTN characters or consider using --ambiguous=iupac",
+			          sequence_filename(_seq), desc);
+		else
+			suicidef ("bad fasta character in %s, %s (%s)\n"
+			          "remove or replace non-ACGTN characters or consider using --ambiguous=iupac",
+			          sequence_filename(_seq), _seq->header, desc);
+		}
+		}
 
 	//////////
 	// read ahead to determine the length of the sequence and to pre-allocate
@@ -7573,7 +7737,7 @@ static void revcomp_in_place
 	u8		nuc;
 	unspos	off = 0;
 
-#ifdef __AVX512VBMI__
+#if defined(__AVX512VBMI__)
 	if (seqLen >= 128 && nucToComplement == nuc_to_complement)
 		{
 		static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
@@ -7598,6 +7762,29 @@ static void revcomp_in_place
 			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutex2var_epi8 (v_cmp0, vrL, v_cmp1));
 			}
 		}
+#elif defined(__AVX2__)
+	if (seqLen >= 64 && nucToComplement == nuc_to_complement)
+		{
+		const __m256i v_rev16 = _mm256_setr_epi8 (
+			15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0,
+			15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+		unspos half = seqLen >> 1;
+		for ( ; off + 32 <= half ; off += 32)
+			{
+			uint8_t tmpL[32], tmpR[32];
+			__m256i vL = _mm256_loadu_si256 ((const __m256i*) (_seq + off));
+			__m256i vR = _mm256_loadu_si256 ((const __m256i*) (_seq + seqLen - 32 - off));
+			vL = _mm256_permute2x128_si256 (_mm256_shuffle_epi8 (vL, v_rev16), _mm256_shuffle_epi8 (vL, v_rev16), 0x01);
+			vR = _mm256_permute2x128_si256 (_mm256_shuffle_epi8 (vR, v_rev16), _mm256_shuffle_epi8 (vR, v_rev16), 0x01);
+			_mm256_storeu_si256 ((__m256i*) tmpL, vL);
+			_mm256_storeu_si256 ((__m256i*) tmpR, vR);
+			for (int k = 0; k < 32; k++)
+				{
+				_seq[off + k]               = nuc_to_complement[tmpR[k]];
+				_seq[seqLen - 32 - off + k] = nuc_to_complement[tmpL[k]];
+				}
+			}
+		}
 #endif
 
 	left  = _seq + off;
@@ -7619,7 +7806,7 @@ static void reverse_in_place
 	u8		nuc;
 	unspos	off = 0;
 
-#ifdef __AVX512VBMI__
+#if defined(__AVX512VBMI__)
 	if (seqLen >= 128)
 		{
 		static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
@@ -7636,6 +7823,23 @@ static void reverse_in_place
 			__m512i vR = _mm512_loadu_si512 ((const void*) (_seq + seqLen - 64 - off));
 			_mm512_storeu_si512 ((void*) (_seq + off),               _mm512_permutexvar_epi8 (v_rev, vR));
 			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutexvar_epi8 (v_rev, vL));
+			}
+		}
+#elif defined(__AVX2__)
+	if (seqLen >= 64)
+		{
+		const __m256i v_rev16 = _mm256_setr_epi8 (
+			15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0,
+			15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+		unspos half = seqLen >> 1;
+		for ( ; off + 32 <= half ; off += 32)
+			{
+			__m256i vL = _mm256_loadu_si256 ((const __m256i*) (_seq + off));
+			__m256i vR = _mm256_loadu_si256 ((const __m256i*) (_seq + seqLen - 32 - off));
+			vL = _mm256_permute2x128_si256 (_mm256_shuffle_epi8 (vL, v_rev16), _mm256_shuffle_epi8 (vL, v_rev16), 0x01);
+			vR = _mm256_permute2x128_si256 (_mm256_shuffle_epi8 (vR, v_rev16), _mm256_shuffle_epi8 (vR, v_rev16), 0x01);
+			_mm256_storeu_si256 ((__m256i*) (_seq + off),               vR);
+			_mm256_storeu_si256 ((__m256i*) (_seq + seqLen - 32 - off), vL);
 			}
 		}
 #endif
@@ -7697,13 +7901,7 @@ static void backward_in_place
    (u8*		_seq,
 	unspos	seqLen)
 	{
-	u8*		left, *right;
-	u8		nuc;
-
-	left  = _seq;
-	right = left + seqLen-1;
-	for ( ; left<=right ; left++,right--)
-		{ nuc = *left;  *left = *right;  *right = nuc; }
+	reverse_in_place (_seq, seqLen);
 	}
 
 //----------
@@ -7807,7 +8005,7 @@ void strncpy_reverse
 	unspos	len)
 	{
 	unspos i = 0;
-#ifdef __AVX512VBMI__
+#if defined(__AVX512VBMI__)
 	static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
 		63,62,61,60,59,58,57,56, 55,54,53,52,51,50,49,48,
 		47,46,45,44,43,42,41,40, 39,38,37,36,35,34,33,32,
@@ -7820,6 +8018,19 @@ void strncpy_reverse
 		__m512i v = _mm512_loadu_si512 ((const void*) (s + len - 64 - i));
 		_mm512_storeu_si512 ((void*) (d + i), _mm512_permutexvar_epi8 (v_rev, v));
 		}
+#elif defined(__AVX2__)
+	{
+	const __m256i v_rev16 = _mm256_setr_epi8 (
+		15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0,
+		15,14,13,12,11,10,9,8,7,6,5,4,3,2,1,0);
+	for ( ; i + 32 <= len ; i += 32)
+		{
+		__m256i v = _mm256_loadu_si256 ((const __m256i*) (s + len - 32 - i));
+		v = _mm256_shuffle_epi8 (v, v_rev16);
+		v = _mm256_permute2x128_si256 (v, v, 0x01);
+		_mm256_storeu_si256 ((__m256i*) (d + i), v);
+		}
+	}
 #endif
 	for ( ; i < len ; i++)
 		d[i] = s[len - 1 - i];

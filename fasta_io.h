@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -49,6 +50,162 @@ static inline uint8_t *anon_mremap_huge(uint8_t *old_p, size_t old_cap, size_t n
 #endif
     *out_cap = sz;
     return (uint8_t *)np;
+}
+
+// ---------- Parallel Multi-Threaded BGZF (bgzip) Fast Path ----------
+typedef struct {
+    size_t   in_off;
+    uint32_t in_len;
+    uint32_t out_len;
+    size_t   out_off;
+} BgzfBlockMeta;
+
+typedef struct {
+    const uint8_t       *in_buf;
+    uint8_t             *out_buf;
+    const BgzfBlockMeta *blocks;
+    size_t               b_beg;
+    size_t               b_end;
+    int                  failed;
+} BgzfWorkerArg;
+
+static void *bgzf_decompress_worker(void *arg) {
+    BgzfWorkerArg *w = (BgzfWorkerArg *)arg;
+    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+    if (!d) { w->failed = 1; return NULL; }
+    for (size_t i = w->b_beg; i < w->b_end; i++) {
+        const BgzfBlockMeta *bm = &w->blocks[i];
+        if (bm->out_len == 0) {
+            // Validate empty EOF BGZF block
+            size_t actual_out = 0;
+            enum libdeflate_result r = libdeflate_gzip_decompress(
+                d, w->in_buf + bm->in_off, bm->in_len, w->out_buf + bm->out_off, 0, &actual_out);
+            if (r != LIBDEFLATE_SUCCESS || actual_out != 0) { w->failed = 1; break; }
+            continue;
+        }
+        size_t actual_out = 0;
+        enum libdeflate_result r = libdeflate_gzip_decompress(
+            d, w->in_buf + bm->in_off, bm->in_len,
+            w->out_buf + bm->out_off, bm->out_len, &actual_out);
+        if (r != LIBDEFLATE_SUCCESS || actual_out != bm->out_len) {
+            w->failed = 1;
+            break;
+        }
+    }
+    libdeflate_free_decompressor(d);
+    return NULL;
+}
+
+// Check if [b .. b + avail) starts with a valid RFC-1952 BGZF block header; returns compressed block size or 0
+static inline uint32_t probe_bgzf_block_len(const uint8_t *b, size_t avail, uint32_t *out_isize) {
+    if (avail < 18) return 0;
+    if (b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || (b[3] & 4) == 0) return 0;
+    uint16_t xlen = 0;
+    memcpy(&xlen, b + 10, 2);
+    if (avail < (size_t)12 + xlen + 8) return 0;
+    size_t pos = 12, end = (size_t)12 + xlen;
+    while (pos + 4 <= end) {
+        uint8_t si1 = b[pos], si2 = b[pos + 1];
+        uint16_t slen = 0;
+        memcpy(&slen, b + pos + 2, 2);
+        if (pos + 4 + slen > end) return 0;
+        if (si1 == 'B' && si2 == 'C' && slen == 2) {
+            uint16_t bsize = 0;
+            memcpy(&bsize, b + pos + 4, 2);
+            uint32_t c_len = (uint32_t)bsize + 1u;
+            if (c_len < 18u || (size_t)c_len > avail) return 0;
+            uint32_t isz = 0;
+            memcpy(&isz, b + c_len - 4, 4);
+            if (isz > 65536u) return 0;
+            *out_isize = isz;
+            return c_len;
+        }
+        pos += 4 + (size_t)slen;
+    }
+    return 0;
+}
+
+static int try_parallel_bgzf_decompress(const uint8_t *in_buf, size_t in_len, RawFileBuf *out_res) {
+    if (in_len < (2ULL << 20)) return 0; // Only worth threading >= 2 MiB compressed
+    uint32_t first_isz = 0;
+    if (probe_bgzf_block_len(in_buf, in_len, &first_isz) == 0) return 0;
+
+    size_t cap = (in_len / 16384ULL) + 64ULL;
+    BgzfBlockMeta *blocks = (BgzfBlockMeta *)malloc(cap * sizeof(BgzfBlockMeta));
+    if (!blocks) return 0;
+
+    size_t n_blocks = 0;
+    size_t in_off = 0, out_off = 0;
+    while (in_off < in_len) {
+        if (in_buf[in_off] == 0) {
+            size_t z = in_off;
+            while (z < in_len && in_buf[z] == 0) z++;
+            if (z == in_len) break;
+        }
+        uint32_t isz = 0;
+        uint32_t clen = probe_bgzf_block_len(in_buf + in_off, in_len - in_off, &isz);
+        if (clen == 0) {
+            free(blocks);
+            return 0;
+        }
+        if (n_blocks >= cap) {
+            cap *= 2;
+            BgzfBlockMeta *nb = (BgzfBlockMeta *)realloc(blocks, cap * sizeof(BgzfBlockMeta));
+            if (!nb) { free(blocks); return 0; }
+            blocks = nb;
+        }
+        blocks[n_blocks].in_off  = in_off;
+        blocks[n_blocks].in_len  = clen;
+        blocks[n_blocks].out_len = isz;
+        blocks[n_blocks].out_off = out_off;
+        n_blocks++;
+        in_off  += clen;
+        out_off += isz;
+    }
+
+    if (n_blocks < 8) {
+        free(blocks);
+        return 0;
+    }
+
+    size_t out_cap = ((out_off + 64ULL) + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+    if (out_cap < (2ULL << 20)) out_cap = 2ULL << 20;
+    uint8_t *out = anon_mmap_huge(out_cap);
+
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int nth = (ncpu > 1) ? (int)(ncpu > 12 ? 12 : ncpu) : 1;
+    if ((size_t)nth > n_blocks / 8) nth = (int)(n_blocks / 8);
+    if (nth < 1) nth = 1;
+
+    BgzfWorkerArg wargs[16];
+    pthread_t ths[16];
+    for (int t = 0; t < nth; t++) {
+        wargs[t].in_buf  = in_buf;
+        wargs[t].out_buf = out;
+        wargs[t].blocks  = blocks;
+        wargs[t].b_beg   = ((size_t)t * n_blocks) / (size_t)nth;
+        wargs[t].b_end   = ((size_t)(t + 1) * n_blocks) / (size_t)nth;
+        wargs[t].failed  = 0;
+        if (t > 0) pthread_create(&ths[t], NULL, bgzf_decompress_worker, &wargs[t]);
+    }
+    bgzf_decompress_worker(&wargs[0]);
+    int any_fail = wargs[0].failed;
+    for (int t = 1; t < nth; t++) {
+        pthread_join(ths[t], NULL);
+        any_fail |= wargs[t].failed;
+    }
+    free(blocks);
+
+    if (any_fail) {
+        munmap(out, out_cap);
+        return 0;
+    }
+
+    out_res->data    = out;
+    out_res->len     = out_off;
+    out_res->cap     = out_cap;
+    out_res->is_mmap = 1;
+    return 1;
 }
 
 // Universal high-speed file/stream reader + multi-member gzip/bgzip/zlib decompressor (libdeflate)
@@ -117,6 +274,12 @@ static RawFileBuf fast_read_raw_file(const char *path) {
 
     // Check for gzip magic (0x1f 0x8b)
     if (in_len >= 18 && in_buf[0] == 0x1f && in_buf[1] == 0x8b) {
+        if (try_parallel_bgzf_decompress(in_buf, in_len, &res)) {
+            if (in_is_mmap) munmap(in_buf, in_cap);
+            else free(in_buf);
+            return res;
+        }
+
         uint32_t isize32 = 0;
         memcpy(&isize32, in_buf + in_len - 4, 4);
         size_t init_cap = (size_t)isize32 + (8ULL << 20);

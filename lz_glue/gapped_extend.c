@@ -68,7 +68,9 @@
 #include "output.h"				// alignment outout format stuff
 
 #define  gapped_extend_owner	// (make this the owner of its globals)
+#if defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
+#endif
 #include "gapped_extend.h"		// interface to this module
 
 // debugging defines
@@ -243,6 +245,12 @@ typedef struct galign
 
 	struct galign* next;		// alignments are linked both by increasing
 	struct galign* prev;		// .. start-point and by decreasing end-point
+	struct galign* obiPrev;		// predecessor in orderBegInc (doubly-linked)
+	struct galign* oedPrev;		// predecessor in orderEndDec (doubly-linked)
+	aliseg*		segArr;			// contiguous segment array in thread-local SegArena
+	u32			nSegs;			// number of segments in segArr
+	u32			insId;			// monotonic insertion id for exact obi tie-breaking
+	u32			visitTag;		// deduplication tag for spatial interval queries
 	} galign;
 
 // input/output for ydrop_align()
@@ -369,6 +377,215 @@ typedef struct sbtable
 // flag related to reprting of "truncated alignments"
 
 static _Thread_local int haveReportedTruncation = false;
+
+//=== Thread-local Contiguous aliseg Arena & O(1) Spatial Row-Bucket Index ===
+
+#define SEG_SLAB_CAP  65536u
+#define SP_BIN_SHIFT  13u     // 8192 bp per vertical row bin
+
+typedef struct SegSlab {
+	struct SegSlab* next;
+	u32             used;
+	u32             cap;
+	aliseg          segs[1];
+} SegSlab;
+
+typedef struct {
+	SegSlab* head;
+	SegSlab* cur;
+	int      active;
+} SegArena;
+
+typedef struct {
+	galign* m;
+	u32     next;
+} SpOvNode;
+
+typedef struct {
+	int      active;
+	u32      n_bins;
+	u32      cap_bins;
+	u32      bm_words;
+	u32      cap_bm;
+	galign** obi_first;
+	galign** oed_first;
+	u64*     obi_bm;
+	u64*     oed_bm;
+	u32*     ov_head;
+	SpOvNode* ov_nodes;
+	u32      ov_used;
+	u32      ov_cap;
+	galign*  obi_tail;
+	galign*  oed_tail;
+	u32      ins_seq;
+	u32      visit_clock;
+} SpatialAlignIdx;
+
+static _Thread_local SegArena        tls_seg_arena = { NULL, NULL, 0 };
+static _Thread_local SpatialAlignIdx tls_sp_idx    = { 0 };
+
+static void seg_arena_reset(SegArena* a) {
+	for (SegSlab* s = a->head; s != NULL; s = s->next) s->used = 0;
+	a->cur = a->head;
+}
+
+static void seg_arena_free_all(SegArena* a) {
+	SegSlab* s = a->head;
+	while (s) {
+		SegSlab* nx = s->next;
+		free(s);
+		s = nx;
+	}
+	a->head = a->cur = NULL;
+	a->active = 0;
+}
+
+static aliseg* seg_arena_reserve(SegArena* a, u32 max_segs) {
+	u32 want = max_segs < 4u ? 4u : max_segs;
+	SegSlab* s = a->cur;
+	while (s != NULL && s->used + want > s->cap) {
+		s = s->next;
+	}
+	if (s == NULL) {
+		u32 cap = want > SEG_SLAB_CAP ? (want + 4096u) : SEG_SLAB_CAP;
+		SegSlab* ns = (SegSlab*)malloc_or_die("seg_arena_reserve", sizeof(SegSlab) + (size_t)(cap - 1u) * sizeof(aliseg));
+		ns->next = NULL;
+		ns->used = 0;
+		ns->cap  = cap;
+		if (a->head == NULL) {
+			a->head = ns;
+		} else {
+			SegSlab* t = a->head;
+			while (t->next != NULL) t = t->next;
+			t->next = ns;
+		}
+		s = ns;
+	}
+	a->cur = s;
+	return &s->segs[s->used];
+}
+
+static inline aliseg* seg_arena_push(SegArena* a) {
+	SegSlab* s = a->cur;
+	if (__builtin_expect(s == NULL || s->used >= s->cap, 0)) {
+		seg_arena_reserve(a, 16u);
+		s = a->cur;
+	}
+	return &s->segs[s->used++];
+}
+
+static void sp_idx_init(SpatialAlignIdx* sp, unspos seq1_len, u32 n_anchors) {
+	if (seq1_len < 16384u || n_anchors < 32u) {
+		sp->active = 0;
+		return;
+	}
+	u32 nb = (u32)(seq1_len >> SP_BIN_SHIFT) + 2u;
+	u32 bw = (nb + 63u) >> 6;
+	if (nb > sp->cap_bins) {
+		u32 nc = nb + (nb >> 2) + 256u;
+		free(sp->obi_first); free(sp->oed_first); free(sp->ov_head);
+		sp->obi_first = (galign**)malloc_or_die("sp_obi_first", (size_t)nc * sizeof(galign*));
+		sp->oed_first = (galign**)malloc_or_die("sp_oed_first", (size_t)nc * sizeof(galign*));
+		sp->ov_head   = (u32*)    malloc_or_die("sp_ov_head",   (size_t)nc * sizeof(u32));
+		sp->cap_bins  = nc;
+	}
+	if (bw > sp->cap_bm) {
+		u32 nc = bw + 64u;
+		free(sp->obi_bm); free(sp->oed_bm);
+		sp->obi_bm = (u64*)malloc_or_die("sp_obi_bm", (size_t)nc * sizeof(u64));
+		sp->oed_bm = (u64*)malloc_or_die("sp_oed_bm", (size_t)nc * sizeof(u64));
+		sp->cap_bm = nc;
+	}
+	if (sp->ov_cap == 0) {
+		sp->ov_cap   = 4096u;
+		sp->ov_nodes = (SpOvNode*)malloc_or_die("sp_ov_nodes", (size_t)sp->ov_cap * sizeof(SpOvNode));
+	}
+	memset(sp->obi_first, 0,    (size_t)nb * sizeof(galign*));
+	memset(sp->oed_first, 0,    (size_t)nb * sizeof(galign*));
+	memset(sp->obi_bm,    0,    (size_t)bw * sizeof(u64));
+	memset(sp->oed_bm,    0,    (size_t)bw * sizeof(u64));
+	memset(sp->ov_head,   0xFF, (size_t)nb * sizeof(u32));
+	sp->n_bins      = nb;
+	sp->bm_words    = bw;
+	sp->ov_used     = 0;
+	sp->obi_tail    = NULL;
+	sp->oed_tail    = NULL;
+	sp->ins_seq     = 0;
+	sp->visit_clock = 0;
+	sp->active      = 1;
+}
+
+static void sp_idx_clear_batch(SpatialAlignIdx* sp) {
+	if (!sp->active) return;
+	memset(sp->obi_first, 0,    (size_t)sp->n_bins * sizeof(galign*));
+	memset(sp->oed_first, 0,    (size_t)sp->n_bins * sizeof(galign*));
+	memset(sp->obi_bm,    0,    (size_t)sp->bm_words * sizeof(u64));
+	memset(sp->oed_bm,    0,    (size_t)sp->bm_words * sizeof(u64));
+	memset(sp->ov_head,   0xFF, (size_t)sp->n_bins * sizeof(u32));
+	sp->ov_used  = 0;
+	sp->obi_tail = NULL;
+	sp->oed_tail = NULL;
+	sp->ins_seq  = 0;
+}
+
+static void sp_idx_free_all(SpatialAlignIdx* sp) {
+	free(sp->obi_first); free(sp->oed_first);
+	free(sp->obi_bm);    free(sp->oed_bm);
+	free(sp->ov_head);   free(sp->ov_nodes);
+	memset(sp, 0, sizeof(*sp));
+}
+
+static inline int sp_next_set_bit(const u64* bm, u32 bm_words, u32 start_bit) {
+	u32 w = start_bit >> 6;
+	if (w >= bm_words) return -1;
+	u64 m = bm[w] & (~0ULL << (start_bit & 63u));
+	while (m == 0ULL) {
+		if (++w >= bm_words) return -1;
+		m = bm[w];
+	}
+	return (int)((w << 6) + (u32)__builtin_ctzll(m));
+}
+
+static inline int sp_prev_set_bit(const u64* bm, u32 start_bit) {
+	u32 w = start_bit >> 6;
+	u32 rem = start_bit & 63u;
+	u64 m = bm[w] & ((rem == 63u) ? ~0ULL : ((1ULL << (rem + 1u)) - 1ULL));
+	while (m == 0ULL) {
+		if (w == 0u) return -1;
+		m = bm[--w];
+	}
+	return (int)((w << 6) + (63u - (u32)__builtin_clzll(m)));
+}
+
+static inline int precedes_in_obi(const galign* a, const galign* b) {
+	return (a->pos1 < b->pos1) || (a->pos1 == b->pos1 && a->insId > b->insId);
+}
+
+// O(log K) contiguous segment lookup: guaranteed never to land on horzSeg because horzSeg.e1 == prev_diagSeg.e1!
+static inline aliseg* find_first_seg_ge(const galign* obi, unspos target_y) {
+	if (__builtin_expect(obi->segArr != NULL, 1)) {
+		aliseg* arr = obi->segArr;
+		u32 n = obi->nSegs;
+		if (n == 0u || arr[n - 1u].e1 < target_y) return NULL;
+		if (n <= 8u) {
+			for (u32 i = 0; i < n; i++) {
+				if (arr[i].e1 >= target_y) return &arr[i];
+			}
+			return NULL;
+		}
+		u32 lo = 0u, hi = n - 1u;
+		while (lo < hi) {
+			u32 mid = (lo + hi) >> 1;
+			if (arr[mid].e1 < target_y) lo = mid + 1u;
+			else                        hi = mid;
+		}
+		return &arr[lo];
+	}
+	for (aliseg* bp = obi->firstSeg; bp != NULL; bp = bp->nextSeg) {
+		if (bp->e1 >= target_y) return bp;
+	}
+	return NULL;
+}
 
 //----------
 //
@@ -1055,6 +1272,10 @@ alignel* gapped_extend
 		suicidef ("gapped_extend can't handle score threshold %s",
 		          score_thresh_to_string (&scoreThresh));
 
+	seg_arena_reset (&tls_seg_arena);
+	tls_seg_arena.active = 1;
+	sp_idx_init (&tls_sp_idx, seq1->len, anchors ? anchors->len : 0u);
+
 	// create a gapped alignment table containing one entry for each HSP (plus
 	// an additional slot for each possible trivial self-alignment-- see
 	// note (1) in init_from_anchors);  note that batched_segments sorts the
@@ -1292,7 +1513,10 @@ alignel* gapped_extend
 		debugSnoopBatches_1;
 
 		if (doHspsInBatches)					// empty the list of bounding
+			{
 			orderBegInc = orderEndDec = NULL;	// .. alignments, for this batch
+			sp_idx_clear_batch (&tls_sp_idx);
+			}
 
 		// convert each anchor in this batch to a gapped extension, processing
 		// the anchors from high score to low (they've previously been sorted
@@ -1423,8 +1647,11 @@ alignel* gapped_extend
 				debugSnoopBlocks_2;
 				free_align_list (mp->align);
 
-				for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
-					{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+				if (!tls_seg_arena.active)
+					{
+					for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
+						{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+					}
 
 				continue;
 				}
@@ -1562,14 +1789,19 @@ alignel* gapped_extend
 			// discard an alignment block's segments
 
 		free_up_segments:
-			for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
-				{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+			if (!tls_seg_arena.active)
+				{
+				for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
+					{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+				}
 			}
 
 		}
 
 	debugSnoopAnchorToGapped_4;
 
+	tls_seg_arena.active = 0;
+	tls_sp_idx.active = 0;
 	free_if_valid ("gapped_extend msp[]", msp);
 
 	return head;
@@ -1593,12 +1825,17 @@ discard_alignments:
 		debugSnoopBlocks_5;
 		free_align_list (mp->align);
 
-		for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
-			{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+		if (!tls_seg_arena.active)
+			{
+			for (bp=mp->firstSeg ; bp!=NULL ; bp=bq)
+				{ bq = bp->nextSeg;  free_if_valid ("gapped_extend seg", bp); }
+			}
 		}
 
 	debugSnoopAnchorToGapped_5;
 
+	tls_seg_arena.active = 0;
+	tls_sp_idx.active = 0;
 	free_if_valid ("gapped_extend msp[]", msp);
 
 	return NULL;
@@ -1731,6 +1968,8 @@ void free_segment_batches (void)
 	{
 	free_if_valid ("free_segment_batches", _segBatches);
 	_segBatches = NULL;
+	seg_arena_free_all (&tls_seg_arena);
+	sp_idx_free_all (&tls_sp_idx);
 	}
 
 //----------
@@ -3478,6 +3717,7 @@ static inline int32_t from_biased_u16(uint16_t u) {
 	return (int32_t)u - 32768;
 }
 
+#if defined(__AVX512BW__)
 static inline int16_t vec_hmax_i16(__m512i v) {
 	__m256i lo = _mm512_castsi512_si256(v);
 	__m256i hi = _mm512_extracti64x4_epi64(v, 1);
@@ -3488,6 +3728,7 @@ static inline int16_t vec_hmax_i16(__m512i v) {
 	m1 = _mm_max_epi16(m1, _mm_srli_si128(m1, 2));
 	return (int16_t)_mm_extract_epi16(m1, 0);
 }
+#endif
 
 // Cold out-of-line exact scalar fallback (<0.01% of blocks: active-segment hit OR peak+prune in same block).
 // Keeping this out-of-line eliminates cold-path register pressure and stack spills in the AVX-512 loop!
@@ -3809,14 +4050,35 @@ static __attribute__((noinline)) score ydrop_one_sided_align_scalar32
 dp32_finished:
 	*(_end1) = row = end1;
 	*(_end2) = col = end2;
-	for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
-		link = tb->space[tbRow[row] + col];
-		op = link & cidBits;
-		if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
-		if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
-		if      (op == cFromI) {         col--; edit_script_ins(script, 1); }
-		else if (op == cFromD) { row--;         edit_script_del(script, 1); }
-		else                   { row--;  col--; edit_script_sub(script, 1); }
+	{
+		u8  runOp  = 0xFFu;
+		u32 runLen = 0u;
+		for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
+			link = tb->space[tbRow[row] + col];
+			op = link & cidBits;
+			if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
+			if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
+			u8 curOp;
+			if      (op == cFromI) {         col--; curOp = cFromI; }
+			else if (op == cFromD) { row--;         curOp = cFromD; }
+			else                   { row--;  col--; curOp = 0;      }
+			if (curOp == runOp) {
+				runLen++;
+			} else {
+				if (runLen > 0u) {
+					if      (runOp == cFromI) edit_script_ins(script, runLen);
+					else if (runOp == cFromD) edit_script_del(script, runLen);
+					else                      edit_script_sub(script, runLen);
+				}
+				runOp  = curOp;
+				runLen = 1u;
+			}
+		}
+		if (runLen > 0u) {
+			if      (runOp == cFromI) edit_script_ins(script, runLen);
+			else if (runOp == cFromD) edit_script_del(script, runLen);
+			else                      edit_script_sub(script, runLen);
+		}
 	}
 	filter_active_segs(&active, 2);
 	return endIsBoundary ? boundaryScore : bestScore;
@@ -3870,6 +4132,9 @@ static score ydrop_one_sided_align
 	if ((N <= 0) || (M <= 0))
 		{ *(_end1) = *(_end2) = 0; return 0; }
 
+#if !defined(__AVX512BW__) && !defined(__AVX2__)
+	return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
+#else
 	ensure_sub32_lut(io->scoring);
 	allSub = io->scoring->sub;
 	gapE   = io->scoring->gapExtend;
@@ -3958,6 +4223,7 @@ static score ydrop_one_sided_align
 		RY = col;
 	}
 
+#if defined(__AVX512BW__)
 	// Hoisted AVX-512BW constants
 	const __m512i v_gapE       = _mm512_set1_epi16((int16_t)gapE);
 	const __m512i v_gapOE      = _mm512_set1_epi16((int16_t)gapOE);
@@ -3970,6 +4236,7 @@ static score ydrop_one_sided_align
 	const __m512i v_cFromI_all = _mm512_set1_epi16(cFromI | iExtend | dExtend);
 	const __m512i v_dExt       = _mm512_set1_epi16(dExtend);
 	const __m512i v_iExt       = _mm512_set1_epi16(iExtend);
+	const __m256i v_cFromI_b32 = _mm256_set1_epi8((char)cFromI);
 
 	int16_t kE_arr[32]         __attribute__((aligned(64)));
 	int16_t km1E_arr[32]       __attribute__((aligned(64)));
@@ -4086,7 +4353,43 @@ static score ydrop_one_sided_align
 		const int has_active = (active != NULL);
 
 		if (__builtin_expect(trimToPeak && (colEnd > col + 4u), 1)) {
-			// --- Phase A: scalar left-peeling until first non-pruned cell ---
+			const __m512i v_sub_row = _mm512_load_si512((const void *)tls_sub32[aCh]);
+			// --- Phase A: AVX-512 accelerated left-peeling until first non-pruned cell ---
+			if (!has_active && col < colEnd) {
+				int32_t thresh0 = bestRel - yDrop;
+				u32 p0 = col - prevLY;
+				if ((int32_t)prevDD[p0] < thresh0) {
+					c_cur = clamp16((int32_t)prevCC[p0] + sub[B[col + 1]]);
+					LY++;
+					*(tbp++) = 0;
+					col++;
+					if (col + 32u <= colEnd) {
+						const __m512i v_th0 = _mm512_set1_epi16((int16_t)thresh0);
+						while (col + 32u <= colEnd) {
+							u32 pk = col - prevLY;
+							__m512i vpcc = _mm512_loadu_si512((const void *)(prevCC + pk - 1));
+							__m512i vb   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
+							__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
+							__m512i vd   = _mm512_loadu_si512((const void *)(prevDD + pk));
+							__mmask32 ms = _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
+							if (ms == 0u) {
+								_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
+								LY += 32u; tbp += 32u; col += 32u;
+								if (col < colEnd)
+									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+							} else {
+								u32 sk = (u32)__builtin_ctz((uint32_t)ms);
+								if (sk > 0u) {
+									_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
+									LY += sk; tbp += sk; col += sk;
+									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+								}
+								break;
+							}
+						}
+					}
+				}
+			}
 			while (col < colEnd) {
 				u32 p = col - prevLY;
 				int32_t d = (int32_t)prevDD[p];
@@ -4140,7 +4443,6 @@ static score ydrop_one_sided_align
 
 			// --- Phase B + C: 32-lane AVX-512BW (with Segmented Kogge-Stone for ANY m_pruned!) ---
 			if (col < colEnd && col > prevLY) {
-				const __m512i v_sub_row = _mm512_load_si512((const void *)tls_sub32[aCh]);
 				const __m512i v_mtag    = _mm512_set1_epi32((int)maskTag);
 				__m512i v_best   = _mm512_set1_epi16((int16_t)bestRel);
 				__m512i v_thresh = _mm512_set1_epi16((int16_t)(bestRel - yDrop));
@@ -4588,6 +4890,16 @@ static score ydrop_one_sided_align
 			q = RY - LY;
 		} else {
 			int32_t thresh = bestRel - yDrop;
+			if (gapE > 0) {
+				while ((i_cur - 31 * gapE >= thresh) && (((sgnpos)(RY + 31u)) <= NN)) {
+					__m512i vc = _mm512_subs_epi16(_mm512_set1_epi16((int16_t)i_cur), v_kE);
+					_mm512_storeu_si512((void *)(curCC + q), vc);
+					_mm512_storeu_si512((void *)(curDD + q), _mm512_subs_epi16(vc, v_gapOE));
+					_mm256_storeu_si256((__m256i *)tbp, v_cFromI_b32);
+					q += 32u; tbp += 32u; RY += 32u;
+					i_cur = clamp16(i_cur - 32 * gapE);
+				}
+			}
 			while ((i_cur >= thresh) && (((sgnpos)RY) <= NN)) {
 				curCC[q] = (int16_t)i_cur;
 				curDD[q] = clamp16(i_cur - gapOE);
@@ -4608,25 +4920,330 @@ static score ydrop_one_sided_align
 		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
 	}
 
+#elif defined(__AVX2__)
+	// Portable 16-lane AVX2 Kogge-Stone int16/uint16 DP for non-AVX-512 x86-64 CPUs
+	const __m256i v_gapE       = _mm256_set1_epi16((int16_t)gapE);
+	const __m256i v_gapOE      = _mm256_set1_epi16((int16_t)gapOE);
+	const __m256i v_neginf     = _mm256_set1_epi16(NEG_INF_16);
+	const __m256i v_15E        = _mm256_set1_epi16((int16_t)(15 * gapE));
+	const __m256i v_16E        = _mm256_set1_epi16((int16_t)(16 * gapE));
+	const __m256i v_cFromD_all = _mm256_set1_epi16(cFromD | iExtend | dExtend);
+	const __m256i v_cFromI_all = _mm256_set1_epi16(cFromI | iExtend | dExtend);
+	const __m256i v_dExt       = _mm256_set1_epi16(dExtend);
+	const __m256i v_iExt       = _mm256_set1_epi16(iExtend);
+	const __m128i v_cFromI_b16 = _mm_set1_epi8((char)cFromI);
+
+	int16_t kE16[16]         __attribute__((aligned(32)));
+	int16_t km1E16[16]       __attribute__((aligned(32)));
+	int16_t bias_oe_kE16[16] __attribute__((aligned(32)));
+	for (int k = 0; k < 16; k++) {
+		kE16[k]         = (int16_t)(k * gapE);
+		km1E16[k]       = (int16_t)(k > 0 ? (k - 1) * gapE : 0);
+		bias_oe_kE16[k] = (int16_t)(uint16_t)(32768u - (uint32_t)gapOE + (uint32_t)(k * gapE));
+	}
+	const __m256i v_kE16      = _mm256_load_si256((const __m256i *)kE16);
+	const __m256i v_km1_E16   = _mm256_load_si256((const __m256i *)km1E16);
+	const __m256i v_bias_oe16 = _mm256_load_si256((const __m256i *)bias_oe_kE16);
+
+	end1 = end2 = 0;
+	bestScore = 0;
+	boundaryScore = negInf;
+	endIsBoundary = false;
+
+	for (row = 1; row <= M; row++) {
+		prevLY = LY;
+		prevRY = RY;
+
+		if (__builtin_expect(bestRel > 18000, 0)) {
+			int32_t delta = bestRel - 10000;
+			__m256i v_delta = _mm256_set1_epi16((int16_t)delta);
+			u32 pw = prevRY - prevLY, k = 0;
+			for (; k + 16u <= pw; k += 16u) {
+				_mm256_storeu_si256((__m256i *)(prevCC + k), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i *)(prevCC + k)), v_delta));
+				_mm256_storeu_si256((__m256i *)(prevDD + k), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i *)(prevDD + k)), v_delta));
+			}
+			for (; k < pw; k++) {
+				prevCC[k] = clamp16((int32_t)prevCC[k] - delta);
+				prevDD[k] = clamp16((int32_t)prevDD[k] - delta);
+			}
+			baseScore += delta;
+			bestRel   -= delta;
+		}
+
+		update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+		if (RY < LY) RY = LY;
+		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
+		tbNeeded = (int)(RY - LY) + yDropTail;
+		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
+		if (__builtin_expect(bufNeed + 128u > dpBuf->cap, 0)) {
+			int curIs1 = (curCC == dpBuf->cc1);
+			soa16_ensure(dpBuf, bufNeed);
+			if (curIs1) { prevCC = dpBuf->cc0; prevDD = dpBuf->dd0; curCC = dpBuf->cc1; curDD = dpBuf->dd1; }
+			else        { prevCC = dpBuf->cc1; prevDD = dpBuf->dd1; curCC = dpBuf->cc0; curDD = dpBuf->dd0; }
+		}
+
+		u32 maskTag = 0;
+		if (active != NULL || alignList != NULL) {
+			dpBuf->tag32++;
+			if (__builtin_expect(dpBuf->tag32 == 0, 0)) {
+				memset(dpBuf->mask, 0, (size_t)dpBuf->cap * sizeof(u32));
+				dpBuf->tag32 = 1;
+			}
+			maskTag = dpBuf->tag32;
+			update_active_segs(reversed, &active, &alignList, dpBuf->mask - prevLY, maskTag,
+			                   row, anchor1, anchor2, LY, RY);
+		}
+
+		tbrow_needed(row + 1);
+		if ((tbp - tb->space) + tbNeeded >= tbLen) {
+			if (gapped_extend_inhibitTruncationReport) goto dp_finished;
+			if (!reversed) fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");", end1 + anchor1 + 1, end2 + anchor2 + 1);
+			else           fprintf(stderr, "truncating alignment starting at (" unsposCommaFmt ");", anchor1 + 2 - end1, anchor2 + 2 - end2);
+			fprintf(stderr, "  anchor at (" unsposCommaFmt ")\n", anchor1, anchor2);
+			if (!haveReportedTruncation) {
+				haveReportedTruncation = true;
+				fprintf(stderr, "truncation can be reduced by using --allocate:traceback to increase traceback memory\n");
+			}
+			goto dp_finished;
+		}
+		tbRow[row] = (u32)((tbp - tb->space) - LY);
+
+		u8 aCh = A[row];
+		sub = allSub[aCh];
+		unspos colEnd = (RY <= N + 1) ? RY : (N + 1);
+		col = LY; npCol = col;
+		int32_t i_cur = (int32_t)NEG_INF_16, c_cur = (int32_t)NEG_INF_16;
+		u32 q = 0;
+		const u32* dpMask = dpBuf->mask;
+		const int has_active = (active != NULL);
+
+		// Prepare 2x16-entry VPSHUFB tables for tls_sub32[aCh][0..31]
+		uint8_t slo0[16], shi0[16], slo1[16], shi1[16];
+		for (int k = 0; k < 16; k++) {
+			uint16_t u0 = (uint16_t)tls_sub32[aCh][k];
+			uint16_t u1 = (uint16_t)tls_sub32[aCh][k + 16];
+			slo0[k] = (uint8_t)(u0 & 0xFFu); shi0[k] = (uint8_t)(u0 >> 8);
+			slo1[k] = (uint8_t)(u1 & 0xFFu); shi1[k] = (uint8_t)(u1 >> 8);
+		}
+		const __m128i v_slo0 = _mm_loadu_si128((const __m128i *)slo0);
+		const __m128i v_shi0 = _mm_loadu_si128((const __m128i *)shi0);
+		const __m128i v_slo1 = _mm_loadu_si128((const __m128i *)slo1);
+		const __m128i v_shi1 = _mm_loadu_si128((const __m128i *)shi1);
+
+		while (col < colEnd) {
+			u32 p = col - prevLY;
+			int32_t d = (int32_t)prevDD[p], c = c_cur, thresh = bestRel - yDrop;
+			if (has_active && dpMask[p] == maskTag) {
+				c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+				LY++; *(tbp++) = 0; col++; continue;
+			}
+			if ((d > c) || (i_cur > c)) {
+				if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
+				else            { c = i_cur; link = cFromI | iExtend | dExtend; }
+				if (c < thresh) { c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]); LY++; *(tbp++) = 0; col++; continue; }
+				i_cur = clamp16(i_cur - gapE); curDD[0] = clamp16(d - gapE);
+			} else {
+				if (c < thresh) { c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]); LY++; *(tbp++) = 0; col++; continue; }
+				if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = false; }
+				int32_t cOpen = c - gapOE; d = clamp16(d - gapE);
+				if (cOpen > d) { curDD[0] = clamp16(cOpen); link = cFromC; }
+				else           { curDD[0] = (int16_t)d;     link = cFromC | dExtend; }
+				i_cur = clamp16(i_cur - gapE);
+				if (cOpen > i_cur) i_cur = clamp16(cOpen); else link |= iExtend;
+			}
+			npCol = col; curCC[0] = (int16_t)c;
+			c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+			*(tbp++) = link; q = 1; col++; break;
+		}
+
+		if (col < colEnd && col > prevLY) {
+			__m256i v_best   = _mm256_set1_epi16((int16_t)bestRel);
+			__m256i v_thresh = _mm256_set1_epi16((int16_t)(bestRel - yDrop));
+			__m256i v_iin_u  = _mm256_set1_epi16((int16_t)to_biased_u16(i_cur));
+			const __m256i v_mtag = _mm256_set1_epi32((int)maskTag);
+
+			while (col + 16u <= colEnd) {
+				u32 p = col - prevLY;
+				if (__builtin_expect(has_active, 0)) {
+					__m256i m0 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(dpMask + p)), v_mtag);
+					__m256i m1 = _mm256_cmpeq_epi32(_mm256_loadu_si256((const __m256i *)(dpMask + p + 8u)), v_mtag);
+					if (!_mm256_testz_si256(m0, m0) || !_mm256_testz_si256(m1, m1)) goto avx2_blk_scalar;
+				}
+				{
+					__m256i v_pcc = _mm256_loadu_si256((const __m256i *)(prevCC + p - 1));
+					__m128i b16   = _mm_loadu_si128((const __m128i *)(B + col));
+					__m128i idx16 = _mm_and_si128(b16, _mm_set1_epi8(31));
+					__m128i is_hi = _mm_cmpgt_epi8(idx16, _mm_set1_epi8(15));
+					__m128i idx_m = _mm_and_si128(idx16, _mm_set1_epi8(15));
+					__m128i rlo   = _mm_blendv_epi8(_mm_shuffle_epi8(v_slo0, idx_m), _mm_shuffle_epi8(v_slo1, idx_m), is_hi);
+					__m128i rhi   = _mm_blendv_epi8(_mm_shuffle_epi8(v_shi0, idx_m), _mm_shuffle_epi8(v_shi1, idx_m), is_hi);
+					__m256i v_sub = _mm256_or_si256(_mm256_cvtepu8_epi16(rlo), _mm256_slli_epi16(_mm256_cvtepu8_epi16(rhi), 8));
+					__m256i v_cd  = _mm256_adds_epi16(v_pcc, v_sub);
+					__m256i v_d   = _mm256_loadu_si256((const __m256i *)(prevDD + p));
+
+					// m_cand: v_cd >= v_d && v_cd >= v_thresh  <=>  !(v_d > v_cd) && !(v_thresh > v_cd)
+					__m256i mc_mask = _mm256_andnot_si256(
+						_mm256_or_si256(_mm256_cmpgt_epi16(v_d, v_cd), _mm256_cmpgt_epi16(v_thresh, v_cd)),
+						_mm256_set1_epi16(-1));
+					__m256i v_u0 = _mm256_and_si256(mc_mask, _mm256_add_epi16(v_cd, v_bias_oe16));
+					__m256i v_u  = _mm256_max_epu16(v_u0, _mm256_bslli_epi128(v_u0, 2));
+					v_u = _mm256_max_epu16(v_u, _mm256_bslli_epi128(v_u, 4));
+					v_u = _mm256_max_epu16(v_u, _mm256_bslli_epi128(v_u, 8));
+					__m256i bc7 = _mm256_unpackhi_epi64(_mm256_shufflehi_epi16(v_u, 0xFF), _mm256_shufflehi_epi16(v_u, 0xFF));
+					v_u = _mm256_max_epu16(v_u, _mm256_permute2x128_si256(bc7, bc7, 0x08));
+
+					// Shift v_u right by 1 uint16 across 128-bit lane boundary
+					__m256i v_u_prev = _mm256_alignr_epi8(v_u, _mm256_permute2x128_si256(v_u, v_u, 0x08), 14);
+					__m256i v_i_u    = _mm256_max_epu16(_mm256_subs_epu16(v_u_prev, v_km1_E16),
+					                                    _mm256_subs_epu16(v_iin_u,  v_kE16));
+					__m256i v_i      = _mm256_add_epi16(v_i_u, v_neginf);
+
+					__m256i v_di   = _mm256_max_epi16(v_d, v_i);
+					__m256i v_c    = _mm256_max_epi16(v_cd, v_di);
+					int m_pruned   = _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_thresh, v_c));
+					int m_best_not = _mm256_movemask_epi8(_mm256_cmpgt_epi16(v_best, v_cd)); // 0xFFFFFFFF iff all v_cd < v_best
+
+					if (__builtin_expect(m_pruned == 0 && m_best_not == -1, 1)) {
+						uint16_t u15 = (uint16_t)_mm_extract_epi16(_mm256_extracti128_si256(v_u, 1), 7);
+						__m256i v_u15 = _mm256_set1_epi16((int16_t)u15);
+						__m256i v_iin_next = _mm256_max_epu16(_mm256_subs_epu16(v_u15,  v_15E),
+						                                      _mm256_subs_epu16(v_iin_u, v_16E));
+
+						__m256i mgap   = _mm256_cmpgt_epi16(v_di, v_cd);
+						__m256i mdgei  = _mm256_cmpgt_epi16(v_i, v_d); // 0xFFFF where i > d
+						__m256i vcopen = _mm256_subs_epi16(v_cd, v_gapOE);
+						__m256i vdmE   = _mm256_subs_epi16(v_d, v_gapE);
+						__m256i vimE   = _mm256_subs_epi16(v_i, v_gapE);
+						__m256i mdext  = _mm256_andnot_si256(_mm256_cmpgt_epi16(vcopen, vdmE), v_dExt);
+						__m256i miext  = _mm256_andnot_si256(_mm256_cmpgt_epi16(vcopen, vimE), v_iExt);
+						__m256i vddB   = _mm256_max_epi16(vcopen, vdmE);
+						__m256i vlnkB  = _mm256_or_si256(mdext, miext);
+						__m256i vlnkA  = _mm256_blendv_epi8(v_cFromD_all, v_cFromI_all, mdgei);
+
+						_mm256_storeu_si256((__m256i *)(curCC + q), v_c);
+						_mm256_storeu_si256((__m256i *)(curDD + q), _mm256_blendv_epi8(vddB, vdmE, mgap));
+						__m256i vlnk16 = _mm256_blendv_epi8(vlnkB, vlnkA, mgap);
+						__m256i pk8    = _mm256_packus_epi16(vlnk16, vlnk16);
+						pk8 = _mm256_permute4x64_epi64(pk8, 0xD8);
+						_mm_storeu_si128((__m128i *)tbp, _mm256_castsi256_si128(pk8));
+
+						v_iin_u = v_iin_next;
+						npCol = col + 15u;
+						q += 16u; tbp += 16u; col += 16u;
+						continue;
+					}
+					if (m_pruned == -1 && m_best_not == -1) {
+						_mm256_storeu_si256((__m256i *)(curCC + q), v_neginf);
+						_mm256_storeu_si256((__m256i *)(curDD + q), v_neginf);
+						_mm_storeu_si128((__m128i *)tbp, _mm_setzero_si128());
+						v_iin_u = _mm256_setzero_si256();
+						q += 16u; tbp += 16u; col += 16u;
+						continue;
+					}
+				}
+			avx2_blk_scalar:
+				i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm256_castsi256_si128(v_iin_u), 0));
+				i_cur = dp_scalar_block_fallback(
+					prevCC, prevDD, curCC + q, curDD + q,
+					dpMask, maskTag, has_active, B, sub, tbp,
+					col, prevLY, 16u, gapE, gapOE, yDrop,
+					baseScore, &bestRel, &bestScore,
+					row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+				q += 16u; tbp += 16u; col += 16u;
+				v_best   = _mm256_set1_epi16((int16_t)bestRel);
+				v_thresh = _mm256_set1_epi16((int16_t)(bestRel - yDrop));
+				v_iin_u  = _mm256_set1_epi16((int16_t)to_biased_u16(i_cur));
+			}
+			i_cur = from_biased_u16((uint16_t)_mm_extract_epi16(_mm256_castsi256_si128(v_iin_u), 0));
+		}
+		if (col < colEnd) {
+			u32 adv = colEnd - col;
+			i_cur = dp_scalar_block_fallback(
+				prevCC, prevDD, curCC + q, curDD + q,
+				dpMask, maskTag, has_active, B, sub, tbp,
+				col, prevLY, adv, gapE, gapOE, yDrop,
+				baseScore, &bestRel, &bestScore,
+				row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+			q += adv; tbp += adv; col = colEnd;
+		}
+
+		if (LY >= RY) goto dp_finished;
+		NN = ((rightSeg != NULL) && (R > 0)) ? (R - 1) : ((sgnpos)N);
+		if (RY > npCol + 1) {
+			RY = npCol + 1;
+			q = RY - LY;
+		} else {
+			int32_t thresh = bestRel - yDrop;
+			if (gapE > 0) {
+				while ((i_cur - 15 * gapE >= thresh) && (((sgnpos)(RY + 15u)) <= NN)) {
+					__m256i vc = _mm256_subs_epi16(_mm256_set1_epi16((int16_t)i_cur), v_kE16);
+					_mm256_storeu_si256((__m256i *)(curCC + q), vc);
+					_mm256_storeu_si256((__m256i *)(curDD + q), _mm256_subs_epi16(vc, v_gapOE));
+					_mm_storeu_si128((__m128i *)tbp, v_cFromI_b16);
+					q += 16u; tbp += 16u; RY += 16u;
+					i_cur = clamp16(i_cur - 16 * gapE);
+				}
+			}
+			while ((i_cur >= thresh) && (((sgnpos)RY) <= NN)) {
+				curCC[q] = (int16_t)i_cur;
+				curDD[q] = clamp16(i_cur - gapOE);
+				q++;
+				i_cur = clamp16(i_cur - gapE);
+				*(tbp++) = cFromI;
+				RY++;
+			}
+		}
+		if (((sgnpos)RY) <= NN) {
+			curCC[q] = NEG_INF_16;
+			curDD[q] = NEG_INF_16;
+			RY++;
+		}
+		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
+		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
+	}
+#endif // __AVX512BW__ / __AVX2__
+
 dp_finished:
 	*(_end1) = row = end1;
 	*(_end2) = col = end2;
 
-	for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
-		link = tb->space[tbRow[row] + col];
-		op = link & cidBits;
-		if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
-		if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
-
-		if      (op == cFromI) {         col--; edit_script_ins(script, 1); }
-		else if (op == cFromD) { row--;         edit_script_del(script, 1); }
-		else                   { row--;  col--; edit_script_sub(script, 1); }
+	{
+		u8  runOp  = 0xFFu;
+		u32 runLen = 0u;
+		for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
+			link = tb->space[tbRow[row] + col];
+			op = link & cidBits;
+			if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
+			if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
+			u8 curOp;
+			if      (op == cFromI) {         col--; curOp = cFromI; }
+			else if (op == cFromD) { row--;         curOp = cFromD; }
+			else                   { row--;  col--; curOp = 0;      }
+			if (curOp == runOp) {
+				runLen++;
+			} else {
+				if (runLen > 0u) {
+					if      (runOp == cFromI) edit_script_ins(script, runLen);
+					else if (runOp == cFromD) edit_script_del(script, runLen);
+					else                      edit_script_sub(script, runLen);
+				}
+				runOp  = curOp;
+				runLen = 1u;
+			}
+		}
+		if (runLen > 0u) {
+			if      (runOp == cFromI) edit_script_ins(script, runLen);
+			else if (runOp == cFromD) edit_script_del(script, runLen);
+			else                      edit_script_sub(script, runLen);
+		}
 	}
 
 	filter_active_segs(&active, 2);
 
 	if (endIsBoundary) return boundaryScore;
 	else               return bestScore;
+#endif // AVX512BW || AVX2
 	}
 
 //----------
@@ -4728,6 +5345,44 @@ static int msp_left_right
 	mRight = mLeft = NULL;
 	bRight = bLeft = NULL;
 
+	if (__builtin_expect(tls_sp_idx.active, 1))
+		{
+		SpatialAlignIdx* sp = &tls_sp_idx;
+		u32 b = (u32)(pos1 >> SP_BIN_SHIFT);
+		if (b >= sp->n_bins) b = sp->n_bins - 1u;
+		for (u32 idx = sp->ov_head[b]; idx != UINT32_MAX; idx = sp->ov_nodes[idx].next)
+			{
+			galign* cand = sp->ov_nodes[idx].m;
+			if (cand->pos1 > pos1 || cand->end1 < pos1) continue;
+			bp = find_first_seg_ge (cand, pos1);
+			if (bp == NULL) continue;
+			if (bp->type == horzSeg)
+				suicide ("msp_left_right: cannot be horizontal");
+			if (bp->type == diagSeg)
+				x = signed_difference (bp->b2, pos2) + signed_difference (pos1, bp->b1);
+			else
+				x = signed_difference (bp->b2, pos2);
+			if (x == 0) return false;
+			if (x > 0)
+				{
+				unspos ux = (unspos) x;
+				if (ux < right || (ux == right && mRight != NULL && precedes_in_obi(cand, mRight)))
+					{ right = ux;  mRight = cand;  bRight = bp; }
+				}
+			else
+				{
+				unspos ux = (unspos) (-x);
+				if (ux < left || (ux == left && mLeft != NULL && precedes_in_obi(cand, mLeft)))
+					{ left = ux;  mLeft = cand;  bLeft = bp; }
+				}
+			}
+		m->rightAlign1 = m->rightAlign2 = mRight;
+		m->rightSeg1   = m->rightSeg2   = bRight;
+		m->leftAlign1  = m->leftAlign2  = mLeft;
+		m->leftSeg1    = m->leftSeg2    = bLeft;
+		return true;
+		}
+
 	// process all alignments in the obi that overlap (along vertical axis)
 	// m's anchor point
 
@@ -4738,8 +5393,7 @@ static int msp_left_right
 
 		// invariant: obi->pos1 <= pos1 <= obi->end1
 
-		for (bp=obi->firstSeg ; bp!=NULL ; bp=bp->nextSeg)
-			{ if (bp->e1 >= pos1) break; }
+		bp = find_first_seg_ge (obi, pos1);
 		if (bp == NULL)
 			continue;
 
@@ -4810,6 +5464,38 @@ static void get_above_below
 	unspos		pos1 = io->anchor1;
 	galign*		mp;
 
+	if (__builtin_expect(tls_sp_idx.active, 1))
+		{
+		SpatialAlignIdx* sp = &tls_sp_idx;
+		u32 b = (u32)(pos1 >> SP_BIN_SHIFT);
+		if (b >= sp->n_bins) b = sp->n_bins - 1u;
+
+		mp = sp->oed_first[b];
+		if (mp != NULL)
+			{
+			while (mp != NULL && mp->end1 >= pos1) mp = mp->prev;
+			}
+		else
+			{
+			int pb = (b > 0u)? sp_prev_set_bit (sp->oed_bm, b - 1u) : -1;
+			mp = (pb >= 0)? sp->oed_first[pb] : NULL;
+			}
+		io->belowList = mp;
+
+		mp = sp->obi_first[b];
+		if (mp != NULL)
+			{
+			while (mp != NULL && mp->pos1 <= pos1) mp = mp->next;
+			}
+		else
+			{
+			int nb = sp_next_set_bit (sp->obi_bm, sp->bm_words, b + 1u);
+			mp = (nb >= 0)? sp->obi_first[nb] : NULL;
+			}
+		io->aboveList = mp;
+		return;
+		}
+
 	for (mp=oed ; mp!=NULL ; mp=mp->prev)
 		{ if (mp->end1 < pos1) break; }
 	io->belowList = mp;
@@ -4852,6 +5538,83 @@ static void align_left_right
 	rightOfBottom  = rightOfTop    = leftOfBottom  = leftOfTop  = seqposInfinity;
 	mRightOfBottom = mLeftOfBottom = mRightOfTop   = mLeftOfTop = NULL;
 	bRightOfBottom = bRightOfTop   = bLeftOfBottom = bLeftOfTop = NULL;
+
+	if (__builtin_expect(tls_sp_idx.active, 1))
+		{
+		SpatialAlignIdx* sp = &tls_sp_idx;
+		u32 b_lo = (u32)(pos1 >> SP_BIN_SHIFT);
+		u32 b_hi = (u32)(end1 >> SP_BIN_SHIFT);
+		if (b_lo >= sp->n_bins) b_lo = sp->n_bins - 1u;
+		if (b_hi >= sp->n_bins) b_hi = sp->n_bins - 1u;
+		u32 vt = ++sp->visit_clock;
+		if (__builtin_expect(vt == 0u, 0)) vt = ++sp->visit_clock;
+
+		for (u32 b = b_lo; b <= b_hi; b++)
+			{
+			for (u32 idx = sp->ov_head[b]; idx != UINT32_MAX; idx = sp->ov_nodes[idx].next)
+				{
+				galign* cand = sp->ov_nodes[idx].m;
+				if (b_hi > b_lo)
+					{
+					if (cand->visitTag == vt) continue;
+					cand->visitTag = vt;
+					}
+				if (cand->pos1 > end1 || cand->end1 < pos1) continue;
+
+				bp = find_first_seg_ge (cand, pos1);
+				if (bp != NULL && bp->b1 <= pos1)
+					{
+					if (bp->type == diagSeg)
+						x = signed_difference (bp->b2, pos2) + signed_difference (pos1, bp->b1);
+					else
+						x = signed_difference (bp->b2, pos2);
+					if (x > 0)
+						{
+						unspos ux = (unspos) x;
+						if (ux < rightOfBottom || (ux == rightOfBottom && mRightOfBottom != NULL && precedes_in_obi(cand, mRightOfBottom)))
+							{ rightOfBottom = ux;  mRightOfBottom = cand;  bRightOfBottom = bp; }
+						}
+					else if (x < 0)
+						{
+						unspos ux = (unspos) (-x);
+						if (ux < leftOfBottom || (ux == leftOfBottom && mLeftOfBottom != NULL && precedes_in_obi(cand, mLeftOfBottom)))
+							{ leftOfBottom = ux;  mLeftOfBottom = cand;  bLeftOfBottom = bp; }
+						}
+					}
+
+				bp = find_first_seg_ge (cand, end1);
+				if (bp != NULL && bp->type != horzSeg && bp->e1 >= end1)
+					{
+					if (bp->type == diagSeg)
+						x = signed_difference (bp->b2, end2) + signed_difference (end1, bp->b1);
+					else
+						x = signed_difference (bp->b2, end2);
+					if (x > 0)
+						{
+						unspos ux = (unspos) x;
+						if (ux < rightOfTop || (ux == rightOfTop && mRightOfTop != NULL && precedes_in_obi(cand, mRightOfTop)))
+							{ rightOfTop = ux;  mRightOfTop = cand;  bRightOfTop = bp; }
+						}
+					else if (x < 0)
+						{
+						unspos ux = (unspos) (-x);
+						if (ux < leftOfTop || (ux == leftOfTop && mLeftOfTop != NULL && precedes_in_obi(cand, mLeftOfTop)))
+							{ leftOfTop = ux;  mLeftOfTop = cand;  bLeftOfTop = bp; }
+						}
+					}
+				}
+			}
+
+		m->rightAlign1 = mRightOfBottom;
+		m->rightSeg1   = bRightOfBottom;
+		m->rightAlign2 = mRightOfTop;
+		m->rightSeg2   = bRightOfTop;
+		m->leftAlign1  = mLeftOfBottom;
+		m->leftSeg1    = bLeftOfBottom;
+		m->leftAlign2  = mLeftOfTop;
+		m->leftSeg2    = bLeftOfTop;
+		return;
+		}
 
 	for ( ; obi!=NULL ; obi=obi->next)
 		{
@@ -4983,6 +5746,76 @@ static void insert_align
 		suicide ("insert_align: null first segment");
 
 	debugSnoopBlocks_6;
+
+	if (__builtin_expect(tls_sp_idx.active, 1))
+		{
+		SpatialAlignIdx* sp = &tls_sp_idx;
+		m->insId = ++sp->ins_seq;
+
+		u32 b1 = (u32)(m->pos1 >> SP_BIN_SHIFT);
+		if (b1 >= sp->n_bins) b1 = sp->n_bins - 1u;
+		mp = sp->obi_first[b1];
+		if (mp != NULL)
+			{
+			while (mp != NULL && mp->pos1 < m->pos1) mp = mp->next;
+			}
+		else
+			{
+			int nb = sp_next_set_bit (sp->obi_bm, sp->bm_words, b1 + 1u);
+			mp = (nb >= 0)? sp->obi_first[nb] : NULL;
+			}
+		mq = (mp != NULL)? mp->obiPrev : sp->obi_tail;
+		m->obiPrev = mq;
+		m->next    = mp;
+		if (mq != NULL) mq->next    = m; else obi = m;
+		if (mp != NULL) mp->obiPrev = m; else sp->obi_tail = m;
+		if (sp->obi_first[b1] == NULL || m->pos1 <= sp->obi_first[b1]->pos1)
+			{
+			sp->obi_first[b1] = m;
+			sp->obi_bm[b1 >> 6] |= (1ULL << (b1 & 63u));
+			}
+
+		u32 b2 = (u32)(m->end1 >> SP_BIN_SHIFT);
+		if (b2 >= sp->n_bins) b2 = sp->n_bins - 1u;
+		mp = sp->oed_first[b2];
+		if (mp != NULL)
+			{
+			while (mp != NULL && mp->end1 > m->end1) mp = mp->prev;
+			}
+		else
+			{
+			int pb = (b2 > 0u)? sp_prev_set_bit (sp->oed_bm, b2 - 1u) : -1;
+			mp = (pb >= 0)? sp->oed_first[pb] : NULL;
+			}
+		mq = (mp != NULL)? mp->oedPrev : sp->oed_tail;
+		m->oedPrev = mq;
+		m->prev    = mp;
+		if (mq != NULL) mq->prev    = m; else oed = m;
+		if (mp != NULL) mp->oedPrev = m; else sp->oed_tail = m;
+		if (sp->oed_first[b2] == NULL || m->end1 >= sp->oed_first[b2]->end1)
+			{
+			sp->oed_first[b2] = m;
+			sp->oed_bm[b2 >> 6] |= (1ULL << (b2 & 63u));
+			}
+
+		u32 span = b2 - b1 + 1u;
+		if (__builtin_expect(sp->ov_used + span > sp->ov_cap, 0))
+			{
+			u32 nc = sp->ov_cap * 2u + span;
+			sp->ov_nodes = (SpOvNode*)realloc_or_die ("sp_ov_nodes", sp->ov_nodes, (size_t)nc * sizeof(SpOvNode));
+			sp->ov_cap = nc;
+			}
+		for (u32 b = b1; b <= b2; b++)
+			{
+			u32 idx = sp->ov_used++;
+			sp->ov_nodes[idx].m    = m;
+			sp->ov_nodes[idx].next = sp->ov_head[b];
+			sp->ov_head[b] = idx;
+			}
+
+		*(_obi) = obi; *(_oed) = oed;
+		return;
+		}
 
 	for (mq=NULL,mp=obi ; mp!=NULL ; mq=mp,mp=mp->next)
 		{ if (mp->pos1 >= m->pos1) break; }
@@ -5937,6 +6770,17 @@ static alignel* format_alignment
 	height = end1 - beg1 + 1;
 	width  = end2 - beg2 + 1;
 
+	if (tls_seg_arena.active)
+		{
+		m->segArr = seg_arena_reserve (&tls_seg_arena, 2u * script->len + 2u);
+		m->nSegs  = 0u;
+		}
+	else
+		{
+		m->segArr = NULL;
+		m->nSegs  = 0u;
+		}
+
 	opIx = 0;
 	for (i=j=0 ; (i<height)||(j<width) ; )
 		{
@@ -5989,8 +6833,38 @@ static void save_seg
 	unspos	e1,
 	unspos	e2)
 	{
-	aliseg* bp = malloc_or_die ("save_seg bp", sizeof(aliseg));
+	aliseg* bp;
 	aliseg* bq;
+
+	if (__builtin_expect(tls_seg_arena.active, 1))
+		{
+		if (m->firstSeg == NULL)
+			{
+			bp = seg_arena_push (&tls_seg_arena);
+			if (m->segArr == NULL) m->segArr = bp;
+			m->nSegs = 1u;
+			bp->b1 = b1;  bp->b2 = b2;  bp->e1 = e1;  bp->e2 = e2;
+			bp->type = diagSeg;
+			m->firstSeg = bp->prevSeg = bp->nextSeg = bp;
+			return;
+			}
+		bq = seg_arena_push (&tls_seg_arena);
+		bq->type = ((b1 == m->firstSeg->prevSeg->e1+1)? horzSeg : vertSeg);
+		bq->b1 = m->firstSeg->prevSeg->e1 + 1;
+		bq->b2 = m->firstSeg->prevSeg->e2 + 1;
+		bq->e1 = b1 - 1;
+		bq->e2 = b2 - 1;
+		insert_seg_to_tail (m, bq);
+
+		bp = seg_arena_push (&tls_seg_arena);
+		bp->b1 = b1;  bp->b2 = b2;  bp->e1 = e1;  bp->e2 = e2;
+		bp->type = diagSeg;
+		insert_seg_to_tail (m, bp);
+		m->nSegs += 2u;
+		return;
+		}
+
+	bp = malloc_or_die ("save_seg bp", sizeof(aliseg));
 
 	bp->b1 = b1;
 	bp->b2 = b2;

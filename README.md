@@ -1,9 +1,10 @@
 # `fast_lastz` & `alnfill_fast`
 
-High-performance AVX-512BW/VBMI/VBMI2 + BMI2 genome alignment engines providing:
+High-performance multi-ISA (`AVX-512` / `AVX2+BMI2` / `Scalar`) and multi-threaded genome alignment engines providing:
 
-1. **`fast_lastz`** — **100% full-featured, drop-in standalone replacement for upstream LASTZ `1.04.61`**, supporting **all** CLI flags, output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `differences`, `text`, `general:...`), input formats (`.fa`, `.fastq`, `.2bit`, `.hsx`, `.nib`, `.qdna`), sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `.2bit/contig`), arbitrary seed/transition/step/chaining/filtering/capsule options, plus **transparent in-memory `.gz` / `bgzip` decompression** on files, sequence actions (`target.fa.gz[multiple]`, `ref.2bit.gz/chr1`), and `stdin`, with **100% byte-for-byte output equivalence (`cmp -s`)** to upstream `lastz`.
-2. **`alnfill_fast`** — Multi-threaded, NUMA-aware, zero-fork in-process FastGA gap-filling engine (`alnfill` drop-in replacement), maintaining **100% sorted PAF SHA-256 equivalence** to upstream `alnfill` + `lastz 1.04.61`.
+1. **`fast_lastz`** — **100% full-featured, drop-in standalone replacement for upstream LASTZ `1.04.61`**, supporting **all** CLI flags, output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `differences`, `text`, `general:...`), input formats (`.fa`, `.fastq`, `.2bit`, `.hsx`, `.nib`, `.qdna`), sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `.2bit/contig`), arbitrary seed/transition/step/chaining/filtering/capsule options, **deterministic multi-threading (`--threads=N` / `-t N`)**, and **transparent zero-copy in-memory `.gz` / parallel `bgzip` decompression** on files, sequence actions (`target.fa.gz[multiple]`, `ref.2bit.gz/chr1`), and `stdin` — with **100% byte-for-byte output equivalence (`cmp -s`)** to upstream single-threaded `lastz` across all ISAs and thread counts.
+2. **`alnfill_fast`** — Multi-threaded, NUMA-aware, zero-fork in-process FastGA gap-filling engine (`alnfill` drop-in replacement) with concurrent zero-copy FastGA backbone PAF merging (`-p backbone.paf`), maintaining **100% sorted PAF SHA-256 equivalence** to upstream `alnfill` + `lastz 1.04.61`.
+3. **`scripts/run_fastga_lastz_paf.sh`** — Unified end-to-end `FastGA -> alngap -> alnfill_fast (-p) -> PAF (-> optional Chain/Net/MAF)` whole-genome alignment pipeline.
 
 Zero external library dependencies beyond standard `-lm -lpthread` (vendors `libdeflate v1.22`).
 
@@ -11,78 +12,77 @@ Zero external library dependencies beyond standard `-lm -lpthread` (vendors `lib
 
 ## Performance Highlights (Dual-Socket Intel Xeon Platinum 8373C / `icx` 2024.0 + LTO + PGO)
 
-### 1. Standalone `fast_lastz` vs Upstream `lastz 1.04.61` (Single Core, `taskset -c 0`, `/dev/shm`)
+### 1. Standalone `fast_lastz` vs Upstream `lastz 1.04.61` (`/dev/shm`)
 
-Real orthologous chromosome alignments (`melGal5` vs `galGal6`), including full process startup, sequence parsing, target indexing, forward + reverse-complement alignment, chaining, formatting, and teardown — **100% byte-for-byte identical (`cmp -s`)**:
+Real orthologous chromosome alignments (`melGal5` `chr1` vs `galGal6` `chr1`), including full process startup, sequence parsing, target indexing, forward + reverse-complement alignment, chaining, formatting, and teardown — **100% byte-for-byte identical (`cmp -s`)** across `1t`, `AVX2`, and `-t 32`:
 
-| Scenario | Upstream `lastz` | `fast_lastz` | Speedup | Peak RSS (`lastz` → `fast`) | `cmp -s` |
-|---|---:|---:|---:|---:|---|
-| 5 Mbp × 5 Mbp default (`12of19`, `--format=maf`) | `25.90 s` | **`3.81 s`** | **`6.80×`** | `137.7 MB` → `414.3 MB` | **PASS** (`6,658` lines) |
-| 5 Mbp × 5 Mbp FastGA (`--format=PAF:wfmash --ambiguous=iupac,n`) | `31.37 s` | **`4.39 s`** | **`7.15×`** | `137.2 MB` → `413.5 MB` | **PASS** (`1,623` lines) |
-| 5 Mbp × 5 Mbp heavy seed (`--seed=14of22 --format=PAF:wfmash`) | `20.52 s` | **`2.22 s`** | **`9.24×`** | `1,053.4 MB` → **`201.1 MB`** | **PASS** (`1,525` lines) |
-| 15 Mbp × 15 Mbp stepped (`--step=10 --chain --format=maf`) | `22.26 s` | **`3.91 s`** | **`5.69×`** | `175.0 MB` → `530.9 MB` | **PASS** (`2,126` lines) |
-| 10 × 500 kbp multi-contig (`target.fa[multiple]`, `--format=maf`) | `26.00 s` | **`3.51 s`** | **`7.41×`** | `120.9 MB` → `126.8 MB` | **PASS** (`6,726` lines) |
-| 5 Mbp × 5 Mbp `.fa.gz` direct (`fast_lastz` vs `gzip -dc \| lastz`) | `31.43 s` | **`4.45 s`** | **`7.06×`** | `136.5 MB` → `412.8 MB` | **PASS** (`1,623` lines) |
-| 1,003 FastGA intervals (`dev_1k`, single-core kernel) | `44.56 s` | **`3.13 s`** | **`14.26×`** | — | **PASS** (`1,801` aligns) |
+| Scenario (`melGal5` × `galGal6`) | Upstream `lastz` (`1t`) | `fast_lastz` `AVX2` (`1t`) | `fast_lastz` `AVX-512` (`1t`) | `fast_lastz` `AVX-512` (`-t 32`) | Speedup (`1t` / `32t`) | Peak RSS (`lastz` → `fast 1t`) | `cmp -s` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 5 Mbp × 5 Mbp default (`12of19`, `--format=maf`) | `36.48 s` | `11.84 s` | **`4.08 s`** | **`2.34 s`** | **`8.94×` / `15.59×`** | `139.1 MB` → **`96.2 MB`** | **PASS** (`13,354` lines) |
+| 5 Mbp × 5 Mbp FastGA (`PAF:wfmash` + `iupac,n`) | `48.95 s` | `15.14 s` | **`5.64 s`** | **`2.61 s`** | **`8.68×` / `18.75×`** | `143.5 MB` → **`103.2 MB`** | **PASS** (`3,279` lines) |
+| 5 Mbp × 5 Mbp heavy seed (`--seed=14of22`, `PAF:wfmash`) | `31.14 s` | `7.65 s` | **`3.53 s`** | — | **`8.82×`** | `1,070.1 MB` → **`87.4 MB`** | **PASS** (`3,077` lines) |
+| 15 Mbp × 15 Mbp stepped (`--step=10 --chain`, `maf`) | `23.67 s` | — | **`3.81 s`** | **`1.42 s`** | **`6.21×` / `16.67×`** | `175.6 MB` → **`150.1 MB`** | **PASS** (`2,494` lines) |
+| 10 × 500 kbp multi-contig (`target.fa[multiple]`, `maf`) | `36.50 s` | — | **`4.03 s`** | **`0.96 s`** | **`9.06×` / `38.02×`** | `139.4 MB` → **`94.7 MB`** | **PASS** (`13,378` lines) |
+| 5 Mbp × 5 Mbp `.fa.gz` / `.bgz.fa.gz` direct (`PAF:wfmash`) | `49.02 s` | — | **`5.66 s`** | **`2.65 s`** (`16t`) | **`8.66×` / `18.50×`** | `142.0 MB` → **`99.5 MB`** | **PASS** (`3,279` lines) |
+| 1,003 FastGA intervals (`dev_1k`, single-core kernel) | `44.56 s` | `8.44 s` | **`3.17 s`** | — | **`14.06×`** (`5.28×` AVX2) | — | **PASS** (`1,801` aligns) |
 
-### 2. Multi-Threaded Whole-Genome `alnfill_fast` vs Upstream `alnfill` (72c / 144t)
+### 2. Multi-Threaded Whole-Genome `alnfill_fast` & Joint `FastGA + LASTZ` Pipeline (72c / 144t)
 
-Verified **100% sorted PAF SHA-256 match** across **1,169,164 intervals / 2,456,570 alignments / 2.00 GB PAF**:
+Verified **100% sorted PAF SHA-256 match** across **1,169,164 intervals / 2,456,570 gap alignments / 2.92 GB merged PAF**:
 
-| Whole-Genome Pair | Intervals (Area) | Upstream `alnfill -t 72` | `alnfill_fast -t 72` | `alnfill_fast -t 144` | Total Speedup (`72t` / `144t`) |
-|---|---:|---:|---:|---:|---:|
-| `galGal6` × `melGal5` (Turkey) | `651,930` (`12,228 T`) | `1,208.42 s` | **`40.43 s`** | **`34.52 s`** | **`29.89×` / `35.01×`** |
-| `galGal6` × `Ficedula albicollis` | `265,977` (`14,966 T`) | `496.96 s` | **`33.51 s`** | **`29.54 s`** | **`14.83×` / `16.82×`** |
-| `galGal6` × `Passer domesticus` | `251,257` (`11,586 T`) | `348.78 s` | **`28.40 s`** | **`24.80 s`** | **`12.28×` / `14.06×`** |
-
----
-
-## Core Architecture & Optimizations
-
-1. **Generalized Parameterized Seed Index & Pinned-ZMM Join (`fast_cli_bridge.c`, `fast_engine.c`)**:
-   - Accelerates arbitrary single seeds (`'S'` strict, `'_'` mixed `1/T/0`, `'H'` half-weight RY) with `2 <= length <= 31`, `1 <= ry_bits <= 15` (`<= 64 KiB` L2-resident `ry_off` CSR index vs upstream's `4^W` table — e.g. `64 KiB` vs `1.07 GiB` on `14of22`), `0 <= ag_bits <= 15`, `0` or `1` transition, and arbitrary `--step=Z`.
-   - Maps `_lzcnt_u32(t_ag ^ q_ag)` via a 33-byte `lz_rank` table to reproduce upstream `seeds.c` shuffled `transFlips[]` ordering 100% identically for any spaced seed.
-   - Supports both packed single-stream `q_pk32` (`q_len < 1M`) and split `q_ag_arr + q_pos_arr` (`q_len >= 1M` whole chromosomes), with 1–8 ZMM pinned target registers (`tn <= 256`) and adaptive `9+9` / `8+8+8`-bit LSD radix sort.
-2. **Dynamic 8-Class Zero-Call Leaf AVX-512BW X-drop Kernel (`fast_cli_bridge.c`, `fast_engine.c`)**:
-   - Dynamically constructs the 64-byte `msub64` AVX-512BW substitution LUT from any runtime `scoreset` (custom `--scores`, `--ambiguous=iupac/n`, plus class `7` for `[multiple]` NUL partition separators with immediate drop barrier).
-   - Evaluates 64-bp left/right lookahead upper bounds inside a `callq`-free leaf loop, deferring surviving HSP candidates (`~0.35%`) to upstream-compatible entropy scoring, chaining (`--chain`), filtering, and reporting.
-3. **32-Lane Segmented Kogge-Stone AVX-512BW Gapped DP + Automatic 32-Bit Exact Fallback (`lz_glue/gapped_extend.c`)**:
-   - 5-step Segmented Kogge-Stone `int16`/`uint16` prefix-max scan (`>2.0 G cells/s/core`), guarded by runtime score/parameter validation (`tls_sub32_ok`) that automatically falls back to exact 32-bit `ydrop_one_sided_align_scalar32` for extreme score matrices, `--ydrop > 14000`, `--noytrim`, or `--quantum`.
-4. **AVX-512VBMI Sequence Ops & Transparent `libdeflate` + `memfd_create` `.gz` Streams (`lz_glue/sequences.c`, `fast_cli_bridge.c`, `fasta_io.h`)**:
-   - 64-byte/cycle `VPERMB` reverse and reverse-complement in `sequences.c`.
-   - Transparent multi-member `.gz` / `bgzip` decompression into seekable in-memory descriptors (`memfd_create`), enabling random-access sequence actions (`seq.fa.gz[1000..50000]`, `multi.fa.gz[multiple]`, `genome.2bit.gz/chr1`, and `stdin` `.gz` pipes) without external `gzip -dc` processes or disk temp files.
-   - Automatic exact fallback to upstream `pos_table` + `seed_search` for `--twins`, `--transition=2`, `--masking`, `--self`, `--chores`, `--targetcapsule`, `--quantum`, etc.
+| Whole-Genome Pair (~1.1 Gbp × 1.1 Gbp) | Intervals | Upstream `alnfill -t 72` | `alnfill_fast -t 72` | `alnfill_fast -t 144` (`-p` merged) | Gap-Fill Speedup (`72t` / `144t`) | End-to-End `FastGA + alngap + alnfill_fast` |
+|---|---:|---:|---:|---:|---:|---:|
+| `galGal6` × `melGal5` (Turkey) | `651,930` | `1,208.42 s` | **`40.57 s`** | **`34.54 s`** (`34.60 s`) | **`29.79×` / `34.99×`** | **`68.66 s`** (vs `1,242.48 s`, **`18.10×`**) |
+| `galGal6` × `Ficedula albicollis` | `265,977` | `496.96 s` | **`33.83 s`** | **`29.03 s`** (`29.06 s`) | **`14.69×` / `17.12×`** | **`65.88 s`** (vs `533.78 s`, **`8.10×`**) |
+| `galGal6` × `Passer domesticus` | `251,257` | `348.78 s` | **`28.76 s`** | **`24.61 s`** (`24.62 s`) | **`12.13×` / `14.17×`** | **`66.86 s`** (vs `391.02 s`, **`5.85×`**) |
 
 ---
 
-## Build
+## Core Architecture & Algorithmic Innovations
 
-Requires an x86-64 Linux system with **BMI2 + AVX-512F/BW/VL/VBMI** (and optional AVX-512VBMI2, e.g., Intel Ice Lake / Sapphire Rapids or AMD Zen 4/5).
+1. **Low-RSS Succinct `(RY, AG)` Rank-Select Target CSR & Zero-Sort Streaming Join (`fast_cli_bridge.c`)**:
+   - Compresses chromosome-scale `<= 24`-bit spaced-seed target tables (`12of19`, custom spaced seeds) into a `2 MiB` bitmask + `1 MiB` `POPCNT` rank directory + dense `uint32_t pos_arr[]`, eliminating both upstream LASTZ's `4^W` table (`1.07 GiB` on `14of22`) and intermediate `16 B/hit` DRAM radix-sort buffers — cutting `5 Mbp × 5 Mbp` Peak RSS to **`87–103 MB` (lower than upstream `lastz`)**.
+   - For `> 24`-bit seeds (`14of22`), uses a bounded-memory `64 kbp` query-tiled RY-bucket join (`87.4 MB` Peak RSS vs upstream's `1,070.1 MB`).
+   - Uses `AVX-512 BITALG` (`VPSHUFBITQMB`) 4-seed/iteration parallel bit-gather alongside `BMI2` `PEXT` and `AVX2` fallback paths.
+2. **Deterministic Multi-Threading (`--threads=N` / `-t N`) in Standalone `fast_lastz` (`fast_cli_bridge.c`, `lz_glue/lastz.c`)**:
+   - **Diagonal-Hash-Partitioned CSR Search**: Partitions `diag_tab[]` along 64-byte cache lines across threads in `1 Mbp` query super-tiles so each diagonal's `oldDiagEnd` state is exclusively owned without locks or atomics, then sorts surviving HSPs (`~0.35%`) by `(chunk, ord_lo)` to guarantee **100% bit-exact** order with `-t 1`.
+   - **Parallel `[multiple]` Target Partition Gapped Extension & Concurrent `+`/`-` Strand Execution**: Distributes target partitions across worker threads (`38.02×` speedup on multi-contig targets) and overlaps `+` strand `gapped_extend` with `-` strand `search + gapped_extend`.
+3. **Dynamic 8-Class Zero-Call Leaf X-Drop (`AVX-512 VBMI+VNNI` / `AVX2`) & Segmented Kogge-Stone Gapped DP (`lz_glue/gapped_extend.c`)**:
+   - Uses 64-bp `AVX-512 VNNI` (`VPDPBUSD`) `int8` left lookahead + 32-lane `int16` prefix-max right scan in a zero-call leaf loop, plus a 32-lane (`AVX-512BW`) / 16-lane (`AVX2`) Segmented Kogge-Stone `int16` Y-drop gapped DP (`> 2.0 G cells/s/core`) with automatic 32-bit exact scalar fallback (`tls_sub32_ok`) for extreme score matrices or `--ydrop > 14000`.
+   - Accelerates dense gapped-extension sweep geometry via an $O(1)$ `8192-bp` vertical bitmap spatial index (`SpatialAlignIdx`), contiguous `_Thread_local` `SegArena`, vectorized Phase-A left-peeling, and run-length batched traceback.
+4. **Zero-Copy `.gz` / Parallel `bgzip` I/O, Direct SIMD PAF Formatter & `-p` Backbone Merge (`fasta_io.h`, `fast_engine.c`, `alnfill_fast.c`)**:
+   - Multi-threaded `libdeflate` BGZF block decompression directly into `memfd_create` `MAP_SHARED` pages, plus single-pass `AVX-512VBMI2` (`VPCOMPRESSB`) FASTA loading.
+   - Single-pass direct `PAF:wfmash` formatter (`0.1–0.2%` of total CPU time) and concurrent `copy_file_range` / `mmap` FastGA backbone PAF prepending (`-p`).
+
+---
+
+## Build (Multi-ISA: `AVX-512`, `AVX2+BMI2`, `Scalar`)
 
 ```bash
-# Auto-detects icx -> clang -> gcc (builds fast_lastz, alnfill_fast, bench_1core)
+# Default (ISA=native): AVX-512BW/VBMI/VBMI2/BITALG/VNNI + BMI2 on Ice Lake / Sapphire Rapids / Zen 4+
 make -j
 
-# Explicit compiler selection
-make clean && make CC=clang -j
-make clean && make CC=gcc -j
+# Portable x86-64-v3 build (AVX2 + BMI2 + FMA, e.g. Haswell / Skylake / Zen 2 / Zen 3)
+make clean && make ISA=avx2 -j
+
+# Pure scalar C baseline (portable across any architecture)
+make clean && make ISA=scalar -j
 ```
 
-For maximum performance on Intel servers (`icx` + `-fp-model=precise` + LTO + single-threaded PGO):
+For maximum performance on Intel servers (`icx` + `-fp-model=precise` + LTO + PGO):
 
 ```bash
 source /opt/intel/oneapi/compiler/2024.0/env/vars.sh
 make clean
-make -j EXTRA_CFLAGS="-fprofile-instr-generate=/tmp/pgo_%m.profraw" \
-        EXTRA_LDFLAGS="-fprofile-instr-generate=/tmp/pgo_%m.profraw"
+make -j EXTRA_CFLAGS="-fprofile-instr-generate=/tmp/pgo_%p_%m.profraw" \
+        EXTRA_LDFLAGS="-fprofile-instr-generate=/tmp/pgo_%p_%m.profraw"
 
-# Collect single-threaded PGO profile on representative inputs
-LLVM_PROFILE_FILE="/tmp/pgo_cli.profraw" taskset -c 0 \
-    ./fast_lastz target.fa.gz query.fa.gz --format=PAF:wfmash --ambiguous=iupac >/dev/null
-llvm-profdata merge -output=/tmp/merged.profdata /tmp/pgo_*.profraw
+./fast_lastz -t 4 target.fa.gz query.fa.gz --format=PAF:wfmash --ambiguous=iupac >/dev/null
+/opt/intel/oneapi/compiler/2024.0/bin/compiler/llvm-profdata merge \
+    -output=/tmp/merged.profdata /tmp/pgo_*.profraw
 
 make clean
-make -j EXTRA_CFLAGS="-fprofile-instr-use=/tmp/merged.profdata -Wno-profile-instr-unprofiled" \
+make -j EXTRA_CFLAGS="-fprofile-instr-use=/tmp/merged.profdata -Wno-profile-instr-out-of-date -Wno-profile-instr-unprofiled" \
         EXTRA_LDFLAGS="-fprofile-instr-use=/tmp/merged.profdata"
 ```
 
@@ -90,20 +90,24 @@ make -j EXTRA_CFLAGS="-fprofile-instr-use=/tmp/merged.profdata -Wno-profile-inst
 
 ## Usage
 
-### Standalone `fast_lastz` (100% Drop-In for `lastz`)
+### 1. Standalone `fast_lastz` (100% Drop-In for `lastz`, Single- or Multi-Threaded)
 
 ```bash
-# Standard MAF / PAF / SAM / BLASTN / general output (supports .fa, .fa.gz, .fq.gz, .2bit, .2bit.gz, stdin)
-./fast_lastz target.fa.gz query.fa.gz --format=maf > out.maf
-./fast_lastz target.fa.gz query.fa.gz --format=PAF:wfmash --ambiguous=iupac --ambiguous=n > out.paf
+# Multi-threaded chromosome or multi-contig alignment (100% byte-identical to single-threaded lastz)
+./fast_lastz -t 16 target.fa.gz query.fa.gz --format=maf > out.maf
+./fast_lastz --threads=32 "target_contigs.fa.gz[multiple]" query.fa.gz --format=PAF:wfmash --ambiguous=iupac --ambiguous=n > out.paf
 
-# Multi-contig target [multiple], subranges [a..b], 2bit contig selection, custom seeds & chaining
-./fast_lastz "target_contigs.fa.gz[multiple]" query.fa.gz --seed=14of22 --chain --format=maf > out.maf
+# Subranges [a..b], 2bit contig selection, custom seeds, chaining, SAM/BLASTN/general formats
 ./fast_lastz "genome.2bit.gz/chr1[1..5000000]" reads.fq.gz --step=10 --format=sam > out.sam
 ```
 
-### Multi-Threaded `alnfill_fast` (Drop-In for FastGA `alnfill`)
+### 2. Multi-Threaded `alnfill_fast` & Joint `FastGA + LASTZ -> PAF (-> MAF)` Workflow
 
 ```bash
-./alnfill_fast -t 144 -o laz.paf target.fa.gz query.fa.gz intervals.txt
+# Gap-fill only (drop-in for alnfill) or zero-copy merged PAF (-p Query_Target.paf)
+./alnfill_fast -t 144 -p Query_Target.paf -o all.paf target.fa.gz query.fa.gz intervals.txt
+
+# Complete end-to-end FastGA + alngap + alnfill_fast -> merged PAF (and optional UCSC Chain/Net/MAF)
+./scripts/run_fastga_lastz_paf.sh -t 72 target.fa.gz query.fa.gz all.paf
+./scripts/run_fastga_lastz_paf.sh -t 72 -m syntenic.maf target.fa.gz query.fa.gz all.paf
 ```

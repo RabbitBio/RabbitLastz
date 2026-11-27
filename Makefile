@@ -1,5 +1,8 @@
 # Portable high-performance Makefile for fast_lastz / alnfill_fast
-# Auto-selects Intel icx -> clang -> gcc with native AVX-512BW/VBMI + BMI2 + LTO
+# Auto-selects Intel icx -> clang -> gcc with multi-ISA support:
+#   make               (ISA=native: AVX-512BW/VBMI/BITALG/VNNI + BMI2 on supported CPUs)
+#   make ISA=avx2      (AVX2 + BMI2 + FMA, portable across x86-64 v3 CPUs)
+#   make ISA=scalar    (Portable baseline scalar C)
 # Zero external library dependencies beyond -lm -lpthread (vendors libdeflate v1.22)
 
 ifeq ($(origin CC),default)
@@ -14,6 +17,8 @@ ifeq ($(origin CC),default)
   endif
 endif
 
+ISA ?= native
+
 VERSION_DEFS := \
 	-DVERSION_MAJOR="\"1\"" \
 	-DVERSION_MINOR="\"04\"" \
@@ -24,15 +29,39 @@ VERSION_DEFS := \
 BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -Ilz_glue -Ithird_party/libdeflate
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
-ifneq ($(findstring icx,$(CC)),)
-  OPT_CFLAGS  := -O3 -xHost -fp-model=precise -flto -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
-  OPT_LDFLAGS := -O3 -fp-model=precise -flto
-else ifneq ($(findstring clang,$(CC)),)
-  OPT_CFLAGS  := -O3 -march=native -mtune=native -flto $(WARN_BASE) -Wno-deprecated-non-prototype
-  OPT_LDFLAGS := -O3 -march=native -flto
+ifeq ($(ISA),avx2)
+  ifneq ($(findstring icx,$(CC)),)
+    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+  else ifneq ($(findstring clang,$(CC)),)
+    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto
+  else
+    OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto $(WARN_BASE)
+    OPT_LDFLAGS := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -flto=auto
+  endif
+else ifeq ($(ISA),scalar)
+  ifneq ($(findstring icx,$(CC)),)
+    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+  else ifneq ($(findstring clang,$(CC)),)
+    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto
+  else
+    OPT_CFLAGS  := -O3 -mno-avx2 -mno-sse4.1 -flto=auto $(WARN_BASE)
+    OPT_LDFLAGS := -O3 -mno-avx2 -mno-sse4.1 -flto=auto
+  endif
 else
-  OPT_CFLAGS  := -O3 -march=native -mtune=native -flto=auto $(WARN_BASE)
-  OPT_LDFLAGS := -O3 -march=native -flto=auto
+  ifneq ($(findstring icx,$(CC)),)
+    OPT_CFLAGS  := -O3 -xHost -fp-model=precise -flto -qopt-zmm-usage=high $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -fp-model=precise -flto
+  else ifneq ($(findstring clang,$(CC)),)
+    OPT_CFLAGS  := -O3 -march=native -mtune=native -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 -march=native -flto
+  else
+    OPT_CFLAGS  := -O3 -march=native -mtune=native -flto=auto $(WARN_BASE)
+    OPT_LDFLAGS := -O3 -march=native -flto=auto
+  endif
 endif
 
 EXTRA_CFLAGS  ?=

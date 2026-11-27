@@ -7,7 +7,10 @@
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <immintrin.h>
 
 #include "fast_cli_bridge.h"
@@ -20,10 +23,46 @@
 #include "segment.h"
 #include "seed_search.h"
 #include "diag_hash.h"
+#include "gapped_extend.h"
 #include "lastz.h"
 
 // ============================================================================
-// 1. Transparent .gz / .bgz Sequence Stream Opener (libdeflate + memfd_create)
+// 0. Thread Count Configuration
+// ============================================================================
+
+#define CLI_MAX_THREADS 64
+
+static int g_cli_threads = 1;
+
+void fast_lastz_cli_set_threads(int n) {
+    if (n < 1) n = 1;
+    if (n > CLI_MAX_THREADS) n = CLI_MAX_THREADS;
+    g_cli_threads = n;
+}
+
+int fast_lastz_cli_get_threads(void) {
+    return g_cli_threads;
+}
+
+static inline uint32_t cli_lzcnt32_safe(uint32_t x) {
+    return x ? (uint32_t)__builtin_clz(x) : 32u;
+}
+
+static void *cli_alloc64(size_t bytes) {
+    size_t sz = bytes < 64 ? 64 : bytes;
+    void *p = NULL;
+    if (posix_memalign(&p, 64, sz) != 0) {
+        perror("posix_memalign FastCliEngine");
+        exit(1);
+    }
+#ifdef MADV_HUGEPAGE
+    if (sz >= (2ULL << 20)) madvise(p, sz, MADV_HUGEPAGE);
+#endif
+    return p;
+}
+
+// ============================================================================
+// 1. Zero-Copy .gz / .bgz Sequence Stream Opener (libdeflate + memfd_create)
 // ============================================================================
 
 static FILE *buf_to_seekable_file(const uint8_t *data, size_t len) {
@@ -32,40 +71,231 @@ static FILE *buf_to_seekable_file(const uint8_t *data, size_t len) {
     mfd = memfd_create("fast_lastz_gz", MFD_CLOEXEC);
 #endif
     if (mfd >= 0) {
-        size_t off = 0;
-        while (off < len) {
-            size_t chunk = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
-            ssize_t nw = write(mfd, data + off, chunk);
-            if (nw < 0) {
-                if (errno == EINTR) continue;
-                perror("write memfd");
-                exit(1);
+        if (len > 0) {
+            if (ftruncate(mfd, (off_t)len) == 0) {
+                void *mp = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+                if (mp != MAP_FAILED) {
+                    memcpy(mp, data, len);
+                    munmap(mp, len);
+                    if (lseek(mfd, 0, SEEK_SET) < 0) { perror("lseek memfd"); exit(1); }
+                    FILE *fp = fdopen(mfd, "rb");
+                    if (!fp) { perror("fdopen memfd"); exit(1); }
+                    return fp;
+                }
             }
-            off += (size_t)nw;
+            size_t off = 0;
+            while (off < len) {
+                size_t chunk = (len - off > (1ULL << 30)) ? (1ULL << 30) : (len - off);
+                ssize_t nw = write(mfd, data + off, chunk);
+                if (nw < 0) {
+                    if (errno == EINTR) continue;
+                    perror("write memfd");
+                    exit(1);
+                }
+                off += (size_t)nw;
+            }
         }
-        if (lseek(mfd, 0, SEEK_SET) < 0) {
-            perror("lseek memfd");
-            exit(1);
-        }
+        if (lseek(mfd, 0, SEEK_SET) < 0) { perror("lseek memfd"); exit(1); }
         FILE *fp = fdopen(mfd, "rb");
-        if (!fp) {
-            perror("fdopen memfd");
-            exit(1);
-        }
+        if (!fp) { perror("fdopen memfd"); exit(1); }
         return fp;
     }
 
     FILE *tf = tmpfile();
-    if (!tf) {
-        perror("tmpfile");
-        exit(1);
-    }
-    if (len > 0 && fwrite(data, 1, len, tf) != len) {
-        perror("fwrite tmpfile");
-        exit(1);
-    }
+    if (!tf) { perror("tmpfile"); exit(1); }
+    if (len > 0 && fwrite(data, 1, len, tf) != len) { perror("fwrite tmpfile"); exit(1); }
     rewind(tf);
     return tf;
+}
+
+// Decompress gzip/bgzip buffer [in_buf .. in_buf + in_len) directly into memfd page cache (zero extra copy!)
+static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len, const char *err_name) {
+#ifdef MFD_CLOEXEC
+    int mfd = memfd_create("fast_lastz_gz", MFD_CLOEXEC);
+    if (mfd >= 0) {
+        // Fast path 1: Parallel BGZF directly into exact-sized memfd
+        uint32_t first_isz = 0;
+        if (in_len >= (2ULL << 20) && probe_bgzf_block_len(in_buf, in_len, &first_isz) != 0) {
+            size_t cap = (in_len / 16384ULL) + 64ULL;
+            BgzfBlockMeta *blocks = (BgzfBlockMeta *)malloc(cap * sizeof(BgzfBlockMeta));
+            if (blocks) {
+                size_t n_blocks = 0, in_off = 0, out_off = 0;
+                int ok_bgzf = 1;
+                while (in_off < in_len) {
+                    if (in_buf[in_off] == 0) {
+                        size_t z = in_off;
+                        while (z < in_len && in_buf[z] == 0) z++;
+                        if (z == in_len) break;
+                    }
+                    uint32_t isz = 0;
+                    uint32_t clen = probe_bgzf_block_len(in_buf + in_off, in_len - in_off, &isz);
+                    if (clen == 0) { ok_bgzf = 0; break; }
+                    if (n_blocks >= cap) {
+                        cap *= 2;
+                        BgzfBlockMeta *nb = (BgzfBlockMeta *)realloc(blocks, cap * sizeof(BgzfBlockMeta));
+                        if (!nb) { ok_bgzf = 0; break; }
+                        blocks = nb;
+                    }
+                    blocks[n_blocks].in_off  = in_off;
+                    blocks[n_blocks].in_len  = clen;
+                    blocks[n_blocks].out_len = isz;
+                    blocks[n_blocks].out_off = out_off;
+                    n_blocks++;
+                    in_off  += clen;
+                    out_off += isz;
+                }
+                if (ok_bgzf && n_blocks >= 8) {
+                    if (out_off == 0) {
+                        free(blocks);
+                        FILE *fp = fdopen(mfd, "rb");
+                        if (!fp) { perror("fdopen memfd"); exit(1); }
+                        return fp;
+                    }
+                    if (ftruncate(mfd, (off_t)out_off) == 0) {
+                        uint8_t *out = (uint8_t *)mmap(NULL, out_off, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+                        if (out != MAP_FAILED) {
+                            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+                            int nth = (ncpu > 1) ? (int)(ncpu > 12 ? 12 : ncpu) : 1;
+                            if ((size_t)nth > n_blocks / 8) nth = (int)(n_blocks / 8);
+                            if (nth < 1) nth = 1;
+                            BgzfWorkerArg wargs[16];
+                            pthread_t ths[16];
+                            for (int t = 0; t < nth; t++) {
+                                wargs[t].in_buf  = in_buf;
+                                wargs[t].out_buf = out;
+                                wargs[t].blocks  = blocks;
+                                wargs[t].b_beg   = ((size_t)t * n_blocks) / (size_t)nth;
+                                wargs[t].b_end   = ((size_t)(t + 1) * n_blocks) / (size_t)nth;
+                                wargs[t].failed  = 0;
+                                if (t > 0) pthread_create(&ths[t], NULL, bgzf_decompress_worker, &wargs[t]);
+                            }
+                            bgzf_decompress_worker(&wargs[0]);
+                            int any_fail = wargs[0].failed;
+                            for (int t = 1; t < nth; t++) {
+                                pthread_join(ths[t], NULL);
+                                any_fail |= wargs[t].failed;
+                            }
+                            munmap(out, out_off);
+                            free(blocks);
+                            if (!any_fail) {
+                                if (lseek(mfd, 0, SEEK_SET) < 0) { perror("lseek memfd"); exit(1); }
+                                FILE *fp = fdopen(mfd, "rb");
+                                if (!fp) { perror("fdopen memfd"); exit(1); }
+                                return fp;
+                            }
+                            blocks = NULL;
+                        }
+                    }
+                }
+                free(blocks);
+            }
+        }
+
+        // Fast path 2: Direct single/multi-member gzip decompression into MAP_SHARED memfd
+        uint32_t isize32 = 0;
+        memcpy(&isize32, in_buf + in_len - 4, 4);
+        size_t out_cap = (size_t)isize32 + (4ULL << 20);
+        if (out_cap < in_len * 3ULL) out_cap = in_len * 4ULL + (4ULL << 20);
+        out_cap = (out_cap + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+        if (out_cap < (2ULL << 20)) out_cap = 2ULL << 20;
+
+        if (ftruncate(mfd, (off_t)out_cap) == 0) {
+            uint8_t *out = (uint8_t *)mmap(NULL, out_cap, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            if (out != MAP_FAILED) {
+                struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+                if (!d) { fprintf(stderr, "[E::fast_lastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
+                size_t in_off = 0, out_off = 0;
+                while (in_off < in_len) {
+                    if (in_buf[in_off] == 0) {
+                        size_t z = in_off;
+                        while (z < in_len && in_buf[z] == 0) z++;
+                        if (z == in_len) break;
+                    }
+                    for (;;) {
+                        if (out_cap - out_off < (1ULL << 20)) {
+                            size_t ncap = out_cap * 2ULL;
+                            if (ftruncate(mfd, (off_t)ncap) != 0) { perror("ftruncate memfd"); exit(1); }
+                            void *np = mremap(out, out_cap, ncap, MREMAP_MAYMOVE);
+                            if (np == MAP_FAILED) { perror("mremap memfd"); exit(1); }
+                            out = (uint8_t *)np;
+                            out_cap = ncap;
+                        }
+                        size_t in_read = 0, out_written = 0;
+                        enum libdeflate_result r = libdeflate_gzip_decompress_ex(
+                            d, in_buf + in_off, in_len - in_off,
+                            out + out_off, out_cap - out_off,
+                            &in_read, &out_written);
+                        if (r == LIBDEFLATE_SUCCESS) {
+                            in_off  += (in_read > 0 ? in_read : 1);
+                            out_off += out_written;
+                            break;
+                        } else if (r == LIBDEFLATE_INSUFFICIENT_SPACE) {
+                            size_t ncap = out_cap * 2ULL;
+                            if (ftruncate(mfd, (off_t)ncap) != 0) { perror("ftruncate memfd"); exit(1); }
+                            void *np = mremap(out, out_cap, ncap, MREMAP_MAYMOVE);
+                            if (np == MAP_FAILED) { perror("mremap memfd"); exit(1); }
+                            out = (uint8_t *)np;
+                            out_cap = ncap;
+                        } else {
+                            fprintf(stderr, "[E::fast_lastz] corrupt gzip stream %s (err=%d)\n",
+                                    err_name ? err_name : "<stdin>", (int)r);
+                            exit(1);
+                        }
+                    }
+                }
+                libdeflate_free_decompressor(d);
+                munmap(out, out_cap);
+                if (ftruncate(mfd, (off_t)out_off) != 0) { perror("ftruncate final memfd"); exit(1); }
+                if (lseek(mfd, 0, SEEK_SET) < 0) { perror("lseek memfd"); exit(1); }
+                FILE *fp = fdopen(mfd, "rb");
+                if (!fp) { perror("fdopen memfd"); exit(1); }
+                return fp;
+            }
+        }
+        close(mfd);
+    }
+#endif
+
+    // Fallback when memfd_create is unavailable
+    uint32_t isize32 = 0;
+    memcpy(&isize32, in_buf + in_len - 4, 4);
+    size_t out_cap = ((size_t)isize32 + (8ULL << 20));
+    if (out_cap < in_len * 3ULL) out_cap = in_len * 4ULL + (8ULL << 20);
+    out_cap = (out_cap + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+    uint8_t *out = anon_mmap_huge(out_cap);
+    struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+    if (!d) { fprintf(stderr, "[E::fast_lastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
+    size_t in_off = 0, out_off = 0;
+    while (in_off < in_len) {
+        if (in_buf[in_off] == 0) {
+            size_t z = in_off;
+            while (z < in_len && in_buf[z] == 0) z++;
+            if (z == in_len) break;
+        }
+        for (;;) {
+            if (out_cap - out_off < (1ULL << 20))
+                out = anon_mremap_huge(out, out_cap, out_cap * 2ULL, &out_cap);
+            size_t in_read = 0, out_written = 0;
+            enum libdeflate_result r = libdeflate_gzip_decompress_ex(
+                d, in_buf + in_off, in_len - in_off,
+                out + out_off, out_cap - out_off, &in_read, &out_written);
+            if (r == LIBDEFLATE_SUCCESS) {
+                in_off += (in_read > 0 ? in_read : 1);
+                out_off += out_written;
+                break;
+            } else if (r == LIBDEFLATE_INSUFFICIENT_SPACE) {
+                out = anon_mremap_huge(out, out_cap, out_cap * 2ULL, &out_cap);
+            } else {
+                fprintf(stderr, "[E::fast_lastz] corrupt gzip stream %s (err=%d)\n",
+                        err_name ? err_name : "<stdin>", (int)r);
+                exit(1);
+            }
+        }
+    }
+    libdeflate_free_decompressor(d);
+    FILE *fp = buf_to_seekable_file(out, out_off);
+    munmap(out, out_cap);
+    return fp;
 }
 
 FILE *fast_lastz_open_seq_stream(const char *filename) {
@@ -93,48 +323,8 @@ FILE *fast_lastz_open_seq_stream(const char *filename) {
         }
 
         if (in_len >= 18 && in_buf[0] == 0x1f && in_buf[1] == 0x8b) {
-            uint32_t isize32 = 0;
-            memcpy(&isize32, in_buf + in_len - 4, 4);
-            size_t init_cap = (size_t)isize32 + (8ULL << 20);
-            if (init_cap < in_len * 3ULL) init_cap = in_len * 4ULL + (8ULL << 20);
-            size_t out_cap = (init_cap + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
-            uint8_t *out = anon_mmap_huge(out_cap);
-
-            struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
-            if (!d) { fprintf(stderr, "[E::fast_lastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
-
-            size_t in_off = 0, out_off = 0;
-            while (in_off < in_len) {
-                if (in_buf[in_off] == 0) {
-                    size_t z = in_off;
-                    while (z < in_len && in_buf[z] == 0) z++;
-                    if (z == in_len) break;
-                }
-                for (;;) {
-                    if (out_cap - out_off < (1ULL << 20)) {
-                        out = anon_mremap_huge(out, out_cap, out_cap * 2ULL, &out_cap);
-                    }
-                    size_t in_read = 0, out_written = 0;
-                    enum libdeflate_result r = libdeflate_gzip_decompress_ex(
-                        d, in_buf + in_off, in_len - in_off,
-                        out + out_off, out_cap - out_off,
-                        &in_read, &out_written);
-                    if (r == LIBDEFLATE_SUCCESS) {
-                        in_off  += (in_read > 0 ? in_read : 1);
-                        out_off += out_written;
-                        break;
-                    } else if (r == LIBDEFLATE_INSUFFICIENT_SPACE) {
-                        out = anon_mremap_huge(out, out_cap, out_cap * 2ULL, &out_cap);
-                    } else {
-                        fprintf(stderr, "[E::fast_lastz] corrupt gzip stream on stdin (err=%d)\n", (int)r);
-                        exit(1);
-                    }
-                }
-            }
-            libdeflate_free_decompressor(d);
+            FILE *fp = decompress_gz_direct_to_memfd(in_buf, in_len, "<stdin>");
             munmap(in_buf, in_cap);
-            FILE *fp = buf_to_seekable_file(out, out_off);
-            munmap(out, out_cap);
             return fp;
         }
 
@@ -149,22 +339,243 @@ FILE *fast_lastz_open_seq_stream(const char *filename) {
     }
     uint8_t magic[2] = { 0, 0 };
     ssize_t nr = read(fd, magic, 2);
-    close(fd);
-
     if (nr == 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 18) {
+            size_t in_len = (size_t)st.st_size;
+            void *mp = mmap(NULL, in_len, PROT_READ, MAP_PRIVATE, fd, 0);
+            close(fd);
+            if (mp == MAP_FAILED) { perror("mmap gz file"); exit(1); }
+#ifdef MADV_SEQUENTIAL
+            madvise(mp, in_len, MADV_SEQUENTIAL);
+#endif
+            FILE *fp = decompress_gz_direct_to_memfd((const uint8_t *)mp, in_len, filename);
+            munmap(mp, in_len);
+            return fp;
+        }
+        close(fd);
         RawFileBuf rb = fast_read_raw_file(filename);
         FILE *fp = buf_to_seekable_file(rb.data, rb.len);
         raw_file_free(&rb);
         return fp;
     }
+    close(fd);
     return fopen_or_die(filename, "rb");
 }
 
 // ============================================================================
-// 2. Generalized Parameterized AVX-512BW/VBMI + BMI2 Seed + X-Drop Engine
+// 2. Deterministic Parallel [multiple] Target Partition Gapped Extend
 // ============================================================================
 
-#if !defined(__AVX512BW__) || !defined(__AVX512VBMI__) || !defined(__BMI2__)
+static _Thread_local tback *tls_ge_tb = NULL;
+
+typedef struct {
+    u32 start_ix;
+    u32 count;
+} GePartSlice;
+
+typedef struct {
+    seq             *seq1;
+    u8              *rev1;
+    seq             *seq2;
+    u8              *rev2;
+    int              inhibitTrivial;
+    scoreset        *scoring;
+    const segtable  *anchors;
+    u32              tb_size;
+    int              allBounds;
+    score            yDrop;
+    int              trimToPeak;
+    sthresh          scoreThresh;
+    const GePartSlice *slices;
+    u32              n_slices;
+    alignel        **part_out;
+    _Atomic u32      next_slice;
+} GeMtPool;
+
+static void *ge_mt_worker(void *arg) {
+    GeMtPool *pool = (GeMtPool *)arg;
+    if (!tls_ge_tb || tls_ge_tb->size < pool->tb_size) {
+        if (tls_ge_tb) free_traceback(tls_ge_tb);
+        tls_ge_tb = new_traceback(pool->tb_size);
+    }
+
+    segtable *sub_st = new_segment_table(256, 0);
+    for (;;) {
+        u32 idx = atomic_fetch_add_explicit(&pool->next_slice, 1u, memory_order_relaxed);
+        if (idx >= pool->n_slices) break;
+
+        u32 cnt = pool->slices[idx].count;
+        if (cnt > sub_st->size) {
+            free_segment_table(sub_st);
+            sub_st = new_segment_table(cnt + 16u, 0);
+        }
+        memcpy(sub_st->seg, pool->anchors->seg + pool->slices[idx].start_ix, (size_t)cnt * sizeof(segment));
+        sub_st->len        = cnt;
+        sub_st->haveScores = pool->anchors->haveScores;
+
+        pool->part_out[idx] = gapped_extend(
+            pool->seq1, pool->rev1,
+            pool->seq2, pool->rev2,
+            pool->inhibitTrivial,
+            pool->scoring,
+            sub_st,
+            tls_ge_tb,
+            pool->allBounds,
+            pool->yDrop,
+            pool->trimToPeak,
+            pool->scoreThresh,
+            0, false, false);
+    }
+    free_segment_table(sub_st);
+    return NULL;
+}
+
+static int has_any_identical_partition(seq *seq1, seq *seq2) {
+    seqpartition *sp1 = &seq1->partition;
+    seqpartition *sp2 = &seq2->partition;
+    if (sp1->p == NULL) return 1;
+    if (sp2->p != NULL) {
+        if (sp1->len != sp2->len) return 0;
+        for (u32 ix = 0; ix < sp1->len; ix++) {
+            unspos l1 = sp1->p[ix].sepAfter - (sp1->p[ix].sepBefore + 1);
+            unspos l2 = sp2->p[ix].sepAfter - (sp2->p[ix].sepBefore + 1);
+            if (l1 != l2) return 0;
+        }
+        return 1; // Conservative fallback if lengths match identically
+    }
+    unspos qlen = seq2->len;
+    for (u32 ix = 0; ix < sp1->len; ix++) {
+        unspos b1 = sp1->p[ix].sepBefore + 1;
+        unspos l1 = sp1->p[ix].sepAfter - b1;
+        if (l1 == qlen) {
+            // Check first & middle byte quickly before memcmp
+            if (qlen == 0 || (seq1->v[b1] == seq2->v[0] && seq1->v[b1 + (qlen >> 1)] == seq2->v[qlen >> 1]))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+alignel *fast_lastz_cli_gapped_extend_mt(
+    seq *seq1, u8 *rev1, seq *seq2, u8 *rev2,
+    int inhibitTrivial, scoreset *scoring, segtable *anchors,
+    tback *tb_main, int allBounds, score yDrop, int trimToPeak,
+    sthresh scoreThresh, u64 maxPairedBases, int overlyPairedWarn, int overlyPairedKeep
+) {
+    if (anchors == NULL || anchors->len == 0) {
+        return gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
+                             tb_main, allBounds, yDrop, trimToPeak, scoreThresh,
+                             maxPairedBases, overlyPairedWarn, overlyPairedKeep);
+    }
+
+    int nth = g_cli_threads;
+    seqpartition *sp1 = &seq1->partition;
+    if (nth <= 1 || sp1->p == NULL || sp1->len < 2u || anchors->len < 16u ||
+        maxPairedBases > 0 || seq2->choresFile != NULL || scoreThresh.t != 'S' ||
+        gapped_extend_verbosity != 0 || gapped_extend_dbgAnchorsProgress != 0 ||
+        gapped_extend_dbgAllowBatches || has_any_identical_partition(seq1, seq2))
+    {
+        tback *use_tb = tb_main;
+        if (use_tb == NULL) {
+            if (!tls_ge_tb) tls_ge_tb = new_traceback(80u * 1024u * 1024u);
+            use_tb = tls_ge_tb;
+        }
+        return gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
+                             use_tb, allBounds, yDrop, trimToPeak, scoreThresh,
+                             maxPairedBases, overlyPairedWarn, overlyPairedKeep);
+    }
+
+    // Group anchors (already sorted by increasing pos1 after reduce_to_points!) into target partitions
+    GePartSlice *slices = (GePartSlice *)malloc((size_t)sp1->len * sizeof(GePartSlice));
+    if (!slices) { perror("malloc GePartSlice"); exit(1); }
+    u32 n_slices = 0;
+    u32 p_ix = 0;
+    u32 a_ix = 0;
+    // Sort anchors by increasing pos1 so each target partition forms a contiguous slice.
+    // Within each partition, gapped_extend() sorts by qSegmentsByDecreasingScore (a strict
+    // total order on s, length, pos2, pos1, id), and partition NUL boundaries are hard walls.
+    sort_segments(anchors, qSegmentsByPos1);
+    const u32 n_anc = anchors->len;
+    const segment *segs = anchors->seg;
+
+    while (a_ix < n_anc && p_ix < sp1->len) {
+        unspos sepAfter = sp1->p[p_ix].sepAfter;
+        if (segs[a_ix].pos1 >= sepAfter) {
+            p_ix++;
+            continue;
+        }
+        u32 beg = a_ix;
+        while (a_ix < n_anc && segs[a_ix].pos1 < sepAfter) a_ix++;
+        slices[n_slices].start_ix = beg;
+        slices[n_slices].count    = a_ix - beg;
+        n_slices++;
+        p_ix++;
+    }
+
+    if (n_slices <= 1u) {
+        free(slices);
+        tback *use_tb = tb_main ? tb_main : (tls_ge_tb ? tls_ge_tb : (tls_ge_tb = new_traceback(80u * 1024u * 1024u)));
+        return gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
+                             use_tb, allBounds, yDrop, trimToPeak, scoreThresh,
+                             maxPairedBases, overlyPairedWarn, overlyPairedKeep);
+    }
+
+    alignel **part_out = (alignel **)calloc(n_slices, sizeof(alignel *));
+    if (!part_out) { perror("calloc part_out"); exit(1); }
+
+    u32 want_tb = tb_main ? tb_main->size : (80u * 1024u * 1024u);
+    GeMtPool pool;
+    pool.seq1           = seq1;
+    pool.rev1           = rev1;
+    pool.seq2           = seq2;
+    pool.rev2           = rev2;
+    pool.inhibitTrivial = inhibitTrivial;
+    pool.scoring        = scoring;
+    pool.anchors        = anchors;
+    pool.tb_size        = want_tb;
+    pool.allBounds      = allBounds;
+    pool.yDrop          = yDrop;
+    pool.trimToPeak     = trimToPeak;
+    pool.scoreThresh    = scoreThresh;
+    pool.slices         = slices;
+    pool.n_slices       = n_slices;
+    pool.part_out       = part_out;
+    atomic_init(&pool.next_slice, 0u);
+
+    int use_nth = (int)n_slices < nth ? (int)n_slices : nth;
+    pthread_t ths[CLI_MAX_THREADS];
+    for (int t = 1; t < use_nth; t++) {
+        pthread_create(&ths[t], NULL, ge_mt_worker, &pool);
+    }
+    ge_mt_worker(&pool);
+    for (int t = 1; t < use_nth; t++) {
+        pthread_join(ths[t], NULL);
+    }
+
+    // Concatenate partition alignment lists in exact orderBegInc (increasing target partition) order
+    alignel *head = NULL, *tail = NULL;
+    for (u32 s = 0; s < n_slices; s++) {
+        alignel *cur = part_out[s];
+        if (!cur) continue;
+        if (!head) {
+            head = tail = cur;
+        } else {
+            tail->next = cur;
+        }
+        while (tail->next != NULL) tail = tail->next;
+    }
+
+    free(part_out);
+    free(slices);
+    return head;
+}
+
+// ============================================================================
+// 3. Multi-ISA Parameterized Seed + X-Drop Engine (AVX-512 & AVX2+BMI2)
+// ============================================================================
+
+#if !((defined(__AVX512BW__) && defined(__AVX512VBMI__) && defined(__BMI2__)) || (defined(__AVX2__) && defined(__BMI2__)))
 
 int  fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq *query, int has_debug_or_stats) {
     (void)p; (void)target; (void)query; (void)has_debug_or_stats;
@@ -175,7 +586,9 @@ int  fast_lastz_cli_is_active(void) { return 0; }
 void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hitProcInfo) {
     (void)target; (void)query; (void)p; (void)hitProcInfo;
 }
-void fast_lastz_cli_cleanup(void) {}
+void fast_lastz_cli_cleanup(void) {
+    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; }
+}
 
 #else
 
@@ -183,6 +596,9 @@ void fast_lastz_cli_cleanup(void) {}
 #define CLI_DIAG_HASH_MASK  (CLI_DIAG_HASH_SIZE - 1u)
 #define CLI_MAX_RY_BUCKETS  32768u
 #define CLI_HSP_CAND_BATCH  4096u
+#define CLI_Q_TILE          65536u
+#define CLI_STREAM_BATCH    16384u
+#define CLI_MT_SUPER_TILE   1048576u
 
 typedef struct {
     uint16_t xor_val;
@@ -199,6 +615,7 @@ typedef struct {
     uint32_t pos2;
     uint32_t stop_l_pos;
     uint32_t stop_r_pos;
+    uint32_t hit_idx;
 } CliHspCand;
 
 typedef struct {
@@ -214,47 +631,58 @@ typedef struct {
     uint32_t  step;
     uint64_t  mask_ry;
     uint64_t  mask_ag;
-    uint8_t   lz_rank[33];        // maps _lzcnt_u32(t_ag ^ q_ag) -> 0..ag_bits in exact transFlips order
-    uint16_t  rank_to_ag_bit[16]; // rank_to_ag_bit[r] = 1u << b for r = 0..ag_bits-1
+    uint64_t  ry_mask4;
+    uint64_t  ag_mask4;
+    uint8_t   lz_rank[33];
+    uint16_t  rank_to_ag_bit[16];
+    uint8_t   ctl_ry[64] __attribute__((aligned(64)));
+    uint8_t   ctl_ag[64] __attribute__((aligned(64)));
 
     // X-drop 8-class SIMD scoring tables
     int       xdrop16_safe;
+    int       xdrop8_safe;
     int       t_cls_ok;
     int32_t   max_sub;
     uint8_t   u2b_128[128] __attribute__((aligned(64)));
     uint8_t   mcls_q[256]  __attribute__((aligned(64)));
     uint8_t   mcls_t[256]  __attribute__((aligned(64)));
     int16_t   msub64[64]   __attribute__((aligned(64)));
+    int8_t    msub8[64]    __attribute__((aligned(64)));
 
-    //Encoded class buffers
+    // Encoded class buffers
     u8       *t_cls;     uint32_t t_cls_cap;
     u8       *q_cls;     uint32_t q_cls_cap;
 
-    // Target RY-partitioned seed index
+    // Target seed index (CSR mode for <=24-bit seeds on large targets, RY-bucket mode otherwise)
+    int       use_csr;
     uint32_t  n_t_seeds;
+    uint32_t  csr_words;
+    uint32_t  csr_groups;
+    uint64_t *csr_bm;    uint32_t csr_bm_cap;
+    uint32_t *csr_rank;  uint32_t csr_rank_cap;
+    uint32_t *csr_off;   uint32_t csr_off_cap;
+
     uint64_t *tmp_pack;  uint32_t seed_cap;
     uint32_t *ry_off;
     uint32_t *ry_cur;
-    uint16_t *ag_arr;
-    uint32_t *pos_arr;
-    uint32_t *ag_next32;
-    uint32_t  arr_cap;
+    uint16_t *ag_arr;    uint32_t ag_cap;
+    uint32_t *pos_arr;   uint32_t pos_cap;
+    uint32_t *ag_next32; uint32_t next_cap;
 
-    // Query scratch buffers
+    // Tiled query scratch buffers (always <= 65536 seeds = < 1 MiB!)
     uint32_t *q_ry_off;
     uint32_t *q_ry_cur;
     uint64_t *q_tmp_pack;
     uint32_t *q_pk32;
-    uint16_t *q_ag_arr;
-    uint32_t *q_pos_arr;
     uint32_t  q_seed_cap;
 
     // Large-bucket lookup array
     uint32_t *ag_head32;
 
-    CliRawHit    *hit_buf;  uint32_t hit_cap;
+    CliRawHit    *hit_buf;     uint32_t hit_cap;
     CliPackedHit *hits_a;
-    CliPackedHit *hits_b;   uint32_t hits_cap;
+    CliPackedHit *hits_b;      uint32_t hits_cap;
+    CliPackedHit *stream_hits; uint32_t stream_cap;
     CliHspCand    cand_buf[CLI_HSP_CAND_BATCH];
 
     uint64_t *diag_tab;
@@ -262,19 +690,6 @@ typedef struct {
 } FastCliEngine;
 
 static FastCliEngine g_cli = { 0 };
-
-static void *cli_alloc64(size_t bytes) {
-    size_t sz = bytes < 64 ? 64 : bytes;
-    void *p = NULL;
-    if (posix_memalign(&p, 64, sz) != 0) {
-        perror("posix_memalign FastCliEngine");
-        exit(1);
-    }
-#ifdef MADV_HUGEPAGE
-    if (sz >= (2ULL << 20)) madvise(p, sz, MADV_HUGEPAGE);
-#endif
-    return p;
-}
 
 static inline uint32_t cli_next_pow2(uint32_t x) {
     if (x <= 1u) return 1u;
@@ -293,7 +708,7 @@ static void cli_ensure_u8(u8 **p, uint32_t *cap, uint32_t need) {
 
 static void cli_ensure_hits(FastCliEngine *ctx, uint32_t need) {
     if (need > ctx->hits_cap) {
-        uint32_t nc = ctx->hits_cap ? ctx->hits_cap * 2u : 262144u;
+        uint32_t nc = ctx->hits_cap ? ctx->hits_cap * 2u : 131072u;
         while (nc < need) nc *= 2u;
         CliPackedHit *na = (CliPackedHit *)cli_alloc64((size_t)nc * sizeof(CliPackedHit));
         CliPackedHit *nb = (CliPackedHit *)cli_alloc64((size_t)nc * sizeof(CliPackedHit));
@@ -308,11 +723,27 @@ static void cli_ensure_hits(FastCliEngine *ctx, uint32_t need) {
     }
 }
 
+static void cli_ensure_stream(FastCliEngine *ctx, uint32_t need) {
+    if (need > ctx->stream_cap) {
+        uint32_t nc = ctx->stream_cap ? ctx->stream_cap * 2u : 32768u;
+        while (nc < need) nc *= 2u;
+        CliPackedHit *ns = (CliPackedHit *)cli_alloc64((size_t)nc * sizeof(CliPackedHit));
+        if (ctx->stream_hits && ctx->stream_cap > 0) {
+            memcpy(ns, ctx->stream_hits, (size_t)ctx->stream_cap * sizeof(CliPackedHit));
+        }
+        free(ctx->stream_hits);
+        ctx->stream_hits = ns;
+        ctx->stream_cap  = nc;
+    }
+}
+
 static int parse_seed_masks_and_ranks(
     seed *s,
     uint64_t *out_ry, uint64_t *out_ag,
     uint32_t *out_ry_bits, uint32_t *out_ag_bits,
-    uint8_t lz_rank[33], uint16_t rank_to_ag_bit[16]
+    uint8_t lz_rank[33], uint16_t rank_to_ag_bit[16],
+    uint8_t ctl_ry[64], uint8_t ctl_ag[64],
+    uint64_t *out_ry_mask4, uint64_t *out_ag_mask4
 ) {
     if (!s || s->next != NULL) return 0;
     if (s->revComp || s->resolvingMask != 0 || s->type == 'R') return 0;
@@ -320,22 +751,35 @@ static int parse_seed_masks_and_ranks(
     if (s->withTrans != 0 && s->withTrans != 1) return 0;
     if (!s->pattern || (int)strlen(s->pattern) != s->length) return 0;
 
+    memset(ctl_ry, 0, 64);
+    memset(ctl_ag, 0, 64);
+
     uint64_t m_ry = 0, m_ag = 0;
     uint32_t n_ones = 0, n_t = 0;
+    uint32_t b_ry = 0, b_ag = 0;
     uint32_t ag_src_bit[16];
 
-    // Scan from rightmost location (loc = 0) to leftmost (loc = length - 1)
-    // so ag_src_bit[0 .. n_ones-1] is in strictly increasing bit order, matching _pext_u64!
     for (int loc = 0; loc < s->length; loc++) {
         char ch = s->pattern[s->length - 1 - loc];
         if (ch == '1') {
             if (s->isHalfweight) return 0;
-            if (n_ones >= 15u) return 0;
+            if (n_ones >= 15u || b_ry >= 15u) return 0;
             m_ry |= 1ULL << (2 * loc);
             m_ag |= 1ULL << (2 * loc + 1);
+            for (uint32_t slot = 0; slot < 4u; slot++) {
+                ctl_ry[slot * 16u + b_ry] = (uint8_t)(32 - loc);
+                ctl_ag[slot * 16u + b_ag] = (uint8_t)(32 - loc);
+            }
+            b_ry++;
+            b_ag++;
             ag_src_bit[n_ones++] = (uint32_t)(2 * loc + 1);
         } else if (ch == 'T' || ch == 't') {
+            if (b_ry >= 15u) return 0;
             m_ry |= 1ULL << (2 * loc);
+            for (uint32_t slot = 0; slot < 4u; slot++) {
+                ctl_ry[slot * 16u + b_ry] = (uint8_t)(32 - loc);
+            }
+            b_ry++;
             n_t++;
         } else if (ch == '0' || ch == 'X' || ch == 'x') {
             // don't-care
@@ -351,7 +795,7 @@ static int parse_seed_masks_and_ranks(
 
     memset(lz_rank, 0, 33);
     memset(rank_to_ag_bit, 0, 16 * sizeof(uint16_t));
-    lz_rank[32] = 0; // xv == 0 -> _lzcnt_u32(0) == 32 -> exact match rank 0
+    lz_rank[32] = 0;
 
     if (s->withTrans == 1 && ag_b > 0) {
         if (!s->transFlips) return 0;
@@ -381,14 +825,12 @@ static int parse_seed_masks_and_ranks(
     *out_ag = m_ag;
     *out_ry_bits = ry_b;
     *out_ag_bits = ag_b;
+    *out_ry_mask4 = ((uint64_t)((1u << ry_b) - 1u)) * 0x0001000100010001ULL;
+    *out_ag_mask4 = (ag_b > 0u) ? (((uint64_t)((1u << ag_b) - 1u)) * 0x0001000100010001ULL) : 0ULL;
     return 1;
 }
 
 int fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq *query, int has_debug_or_stats) {
-#if !defined(__AVX512BW__) || !defined(__AVX512VBMI__) || !defined(__BMI2__)
-    (void)p; (void)target; (void)query; (void)has_debug_or_stats;
-    return 0;
-#else
     if (has_debug_or_stats) return 0;
     if (!p || !target || !target->v) return 0;
     if (p->inferScores || p->capsule != NULL || p->writeCapsule || p->anchorsFile != NULL) return 0;
@@ -413,12 +855,12 @@ int fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq
     if (seed_search_dbgDumpRawHits || seed_search_dbgShowHits || seed_search_dbgShowCoverage || seed_search_dbgShowRejections) return 0;
     if (p->step < 1u) return 0;
 
-    uint64_t m_ry, m_ag;
+    uint64_t m_ry, m_ag, rym4, agm4;
     uint32_t ry_b, ag_b;
-    uint8_t  tmp_lz[33];
+    uint8_t  tmp_lz[33], tmp_cr[64], tmp_ca[64];
     uint16_t tmp_r2b[16];
-    return parse_seed_masks_and_ranks(p->hitSeed, &m_ry, &m_ag, &ry_b, &ag_b, tmp_lz, tmp_r2b);
-#endif
+    return parse_seed_masks_and_ranks(p->hitSeed, &m_ry, &m_ag, &ry_b, &ag_b,
+                                      tmp_lz, tmp_r2b, tmp_cr, tmp_ca, &rym4, &agm4);
 }
 
 int fast_lastz_cli_is_active(void) {
@@ -429,18 +871,19 @@ static inline score clamp_xdrop_sub(score sv, score bad_clamp) {
     return (sv < bad_clamp) ? bad_clamp : sv;
 }
 
-static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, score xDrop) {
+static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, score xDrop, int has_partitions) {
     memset(ctx->mcls_q, 0x80, sizeof(ctx->mcls_q));
     memset(ctx->mcls_t, 0x80, sizeof(ctx->mcls_t));
     memset(ctx->msub64, 0, sizeof(ctx->msub64));
+    memset(ctx->msub8,  0, sizeof(ctx->msub8));
     ctx->xdrop16_safe = 0;
+    ctx->xdrop8_safe  = 0;
     ctx->max_sub = 100;
 
     if (!ms || xDrop < 0 || xDrop > 15000) return;
 
-    const score bad_clamp = -(xDrop + 256); // <= -256, >= -15256, mathematically guaranteed immediate X-drop
+    const score bad_clamp = -(xDrop + 256);
 
-    // Priority order so common DNA/softmask/N/X/partition-NUL chars always claim the 8 classes first
     static const uint8_t prio_chars[] = {
         0,
         'A', 'C', 'G', 'T',
@@ -451,14 +894,16 @@ static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, scor
     };
 
     uint8_t accepted[64];
-    uint8_t acc_cls[64];
     int     n_acc = 0;
     uint8_t cls_reps[8];
     int     n_cls = 0;
 
-    for (size_t pi = 0; pi < sizeof(prio_chars); pi++) {
+    // When neither target nor query has NUL internal partition separators, skip prio_chars[0] (NUL)
+    // so all active classes represent real sequence characters (enabling int8 VNNI when scores in [-127, 127]!)
+    size_t start_pi = has_partitions ? 0 : 1;
+
+    for (size_t pi = start_pi; pi < sizeof(prio_chars); pi++) {
         uint8_t ch = prio_chars[pi];
-        // Check score range of ch with itself and all already-accepted chars
         int range_ok = 1;
         score self_s = clamp_xdrop_sub(ms->sub[ch][ch], bad_clamp);
         if (self_s < -16000 || self_s > 900) range_ok = 0;
@@ -470,7 +915,6 @@ static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, scor
         }
         if (!range_ok) continue;
 
-        // Try to match an existing class representative
         int matched_c = -1;
         for (int c = 0; c < n_cls; c++) {
             uint8_t rep = cls_reps[c];
@@ -493,16 +937,14 @@ static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, scor
         }
 
         if (matched_c < 0) {
-            if (n_cls >= 8) continue; // Leave rare char as 0x80 (triggers exact scalar fallback if encountered)
+            if (n_cls >= 8) continue;
             matched_c = n_cls++;
             cls_reps[matched_c] = ch;
         }
 
-        accepted[n_acc] = ch;
-        acc_cls[n_acc]  = (uint8_t)matched_c;
-        n_acc++;
-        ctx->mcls_q[ch] = (uint8_t)matched_c;
-        ctx->mcls_t[ch] = (uint8_t)(matched_c << 3);
+        accepted[n_acc++] = ch;
+        ctx->mcls_q[ch]   = (uint8_t)matched_c;
+        ctx->mcls_t[ch]   = (uint8_t)(matched_c << 3);
     }
 
     if (n_cls == 0 || ctx->mcls_q['A'] >= 8u || ctx->mcls_q['C'] >= 8u ||
@@ -510,16 +952,17 @@ static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, scor
         return;
     }
 
-    score max_s = 1;
+    score max_s = 1, min_s = 0;
     for (int a = 0; a < n_cls; a++) {
         for (int b = 0; b < n_cls; b++) {
             score sv = clamp_xdrop_sub(ms->sub[cls_reps[a]][cls_reps[b]], bad_clamp);
             if (sv > max_s) max_s = sv;
+            if (sv < min_s) min_s = sv;
             ctx->msub64[(a << 3) | b] = (int16_t)sv;
+            if (sv >= -127 && sv <= 127) ctx->msub8[(a << 3) | b] = (int8_t)sv;
         }
     }
 
-    // Self-verify 100% exactness across all accepted pairs
     for (int i = 0; i < n_acc; i++) {
         uint8_t ci = accepted[i];
         for (int j = 0; j < n_acc; j++) {
@@ -531,11 +974,13 @@ static void build_dynamic_xdrop_lut(FastCliEngine *ctx, const scoreset *ms, scor
         }
     }
 
-    ctx->max_sub = (int32_t)max_s;
+    ctx->max_sub      = (int32_t)max_s;
     ctx->xdrop16_safe = 1;
+    ctx->xdrop8_safe  = (!has_partitions && min_s >= -127 && max_s <= 127);
 }
 
 static inline int cli_encode_mcls(u8 *dst, const u8 *src, uint32_t len, const uint8_t *lut) {
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
     const __m512i v_lut0 = _mm512_load_si512((const void *)(lut +  0));
     const __m512i v_lut1 = _mm512_load_si512((const void *)(lut + 64));
     __m512i v_or = _mm512_setzero_si512();
@@ -554,12 +999,30 @@ static inline int cli_encode_mcls(u8 *dst, const u8 *src, uint32_t len, const ui
         or_s |= c;
     }
     return (bad == 0ULL) && ((or_s & 0x80u) == 0u);
+#else
+    uint8_t or0 = 0, or1 = 0, or2 = 0, or3 = 0;
+    uint32_t i = 0;
+    for (; i + 4u <= len; i += 4u) {
+        uint8_t c0 = lut[src[i + 0u]], c1 = lut[src[i + 1u]];
+        uint8_t c2 = lut[src[i + 2u]], c3 = lut[src[i + 3u]];
+        dst[i + 0u] = c0; dst[i + 1u] = c1;
+        dst[i + 2u] = c2; dst[i + 3u] = c3;
+        or0 |= c0; or1 |= c1; or2 |= c2; or3 |= c3;
+    }
+    uint8_t or_s = (uint8_t)(or0 | or1 | or2 | or3);
+    for (; i < len; i++) {
+        uint8_t c = lut[src[i]];
+        dst[i] = c;
+        or_s |= c;
+    }
+    return (or_s & 0x80u) == 0u;
+#endif
 }
 
-// Packed u64 layout: ((uint64_t)pos << 30) | ((uint64_t)ry << 15) | (uint64_t)ag
-static uint32_t cli_extract_seeds_packed(
+// Extract seeds whose 1-based end position pos is in (pos_beg, pos_end], storing relative (pos - pos_sub) in bits [63:30]
+static uint32_t cli_extract_seeds_range(
     const FastCliEngine *ctx,
-    const u8 *seq, uint32_t len, uint32_t step,
+    const u8 *seq, uint32_t pos_beg, uint32_t pos_end, uint32_t pos_sub, uint32_t step,
     uint64_t *pack_out, uint32_t *ry_cnt
 ) {
     const uint32_t seed_len = ctx->seed_len;
@@ -567,24 +1030,102 @@ static uint32_t cli_extract_seeds_packed(
     const uint64_t mask_ag  = ctx->mask_ag;
 
     memset(ry_cnt, 0, (size_t)ctx->ry_buckets * sizeof(uint32_t));
-    const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
-    const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
-    uint8_t bbuf[64] __attribute__((aligned(64)));
-
     uint64_t w = 0;
     uint32_t run = 0;
     uint32_t n = 0;
-    uint32_t i = 0;
+    uint32_t i = (pos_beg >= seed_len - 1u) ? (pos_beg - (seed_len - 1u)) : 0u;
+
+    const s8 *u2b = upper_nuc_to_bits;
+    // Warmup up to pos_beg so main loop starts cleanly at i == pos_beg (where pos = i + 1 > pos_beg!)
+    for (; i < pos_beg && i < pos_end; i++) {
+        int8_t b = u2b[seq[i]];
+        if (b < 0) { run = 0; w = 0; }
+        else       { w = (w << 2) | (uint64_t)(uint8_t)b; run++; }
+    }
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+    const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+    uint8_t bbuf[64] __attribute__((aligned(64)));
+#if defined(__AVX512BITALG__)
+    const __m512i v_bit0   = _mm512_set1_epi8(1);
+    const __m512i v_bit1   = _mm512_set1_epi8(2);
+    const __m512i v_ctl_ry = _mm512_load_si512((const void *)ctx->ctl_ry);
+    const __m512i v_ctl_ag = _mm512_load_si512((const void *)ctx->ctl_ag);
+    const uint64_t rym4    = ctx->ry_mask4;
+    const uint64_t agm4    = ctx->ag_mask4;
+    static const uint64_t sh_init[8] __attribute__((aligned(64))) = { 0,0, 1,1, 2,2, 3,3 };
+    const __m512i v_sh0 = _mm512_load_si512((const void *)sh_init);
+    const __m512i v_sh4 = _mm512_set1_epi64(4);
+    uint64_t ry_prev = 0, ag_prev = 0;
+    uint32_t bitalg_ready = 0; // becomes >= 32 after first 64B vector iteration
+#endif
 
     if (step == 1u) {
-        for (; i + 64u <= len; i += 64u) {
+        for (; i + 64u <= pos_end; i += 64u) {
             __m512i v_in  = _mm512_loadu_si512((const void *)(seq + i));
             __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
             __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
             if (bad == 0xFFFFFFFFFFFFFFFFULL) {
                 run = 0; w = 0;
+#if defined(__AVX512BITALG__)
+                ry_prev = 0; ag_prev = 0; bitalg_ready = 0;
+#endif
                 continue;
             }
+#if defined(__AVX512BITALG__)
+            uint64_t ry_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit0);
+            uint64_t ag_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit1);
+            if (bad == 0ULL && run >= 32u && bitalg_ready) {
+                uint64_t ry_lo = (ry_prev >> 32) | (ry_cur << 32);
+                uint64_t ag_lo = (ag_prev >> 32) | (ag_cur << 32);
+                __m512i v_ry_lo = _mm512_set1_epi64((long long)ry_lo);
+                __m512i v_ag_lo = _mm512_set1_epi64((long long)ag_lo);
+                __m512i v_sh = v_sh0;
+                for (uint32_t k = 0; k < 32u; k += 4u) {
+                    uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_lo, v_sh), v_ctl_ry) & rym4;
+                    uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_lo, v_sh), v_ctl_ag) & agm4;
+                    v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                    uint32_t ry0 = (uint32_t)(r4 & 0xFFFFu),         ag0 = (uint32_t)(a4 & 0xFFFFu);
+                    uint32_t ry1 = (uint32_t)((r4 >> 16) & 0xFFFFu), ag1 = (uint32_t)((a4 >> 16) & 0xFFFFu);
+                    uint32_t ry2 = (uint32_t)((r4 >> 32) & 0xFFFFu), ag2 = (uint32_t)((a4 >> 32) & 0xFFFFu);
+                    uint32_t ry3 = (uint32_t)(r4 >> 48),             ag3 = (uint32_t)(a4 >> 48);
+                    uint64_t p0  = (uint64_t)(i + k + 1u - pos_sub);
+                    pack_out[n + 0u] = ((p0 + 0u) << 30) | (uint64_t)((ry0 << 15) | ag0);
+                    pack_out[n + 1u] = ((p0 + 1u) << 30) | (uint64_t)((ry1 << 15) | ag1);
+                    pack_out[n + 2u] = ((p0 + 2u) << 30) | (uint64_t)((ry2 << 15) | ag2);
+                    pack_out[n + 3u] = ((p0 + 3u) << 30) | (uint64_t)((ry3 << 15) | ag3);
+                    ry_cnt[ry0]++; ry_cnt[ry1]++; ry_cnt[ry2]++; ry_cnt[ry3]++;
+                    n += 4u;
+                }
+                __m512i v_ry_hi = _mm512_set1_epi64((long long)ry_cur);
+                __m512i v_ag_hi = _mm512_set1_epi64((long long)ag_cur);
+                v_sh = v_sh0;
+                for (uint32_t k = 32u; k < 64u; k += 4u) {
+                    uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_hi, v_sh), v_ctl_ry) & rym4;
+                    uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_hi, v_sh), v_ctl_ag) & agm4;
+                    v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                    uint32_t ry0 = (uint32_t)(r4 & 0xFFFFu),         ag0 = (uint32_t)(a4 & 0xFFFFu);
+                    uint32_t ry1 = (uint32_t)((r4 >> 16) & 0xFFFFu), ag1 = (uint32_t)((a4 >> 16) & 0xFFFFu);
+                    uint32_t ry2 = (uint32_t)((r4 >> 32) & 0xFFFFu), ag2 = (uint32_t)((a4 >> 32) & 0xFFFFu);
+                    uint32_t ry3 = (uint32_t)(r4 >> 48),             ag3 = (uint32_t)(a4 >> 48);
+                    uint64_t p0  = (uint64_t)(i + k + 1u - pos_sub);
+                    pack_out[n + 0u] = ((p0 + 0u) << 30) | (uint64_t)((ry0 << 15) | ag0);
+                    pack_out[n + 1u] = ((p0 + 1u) << 30) | (uint64_t)((ry1 << 15) | ag1);
+                    pack_out[n + 2u] = ((p0 + 2u) << 30) | (uint64_t)((ry2 << 15) | ag2);
+                    pack_out[n + 3u] = ((p0 + 3u) << 30) | (uint64_t)((ry3 << 15) | ag3);
+                    ry_cnt[ry0]++; ry_cnt[ry1]++; ry_cnt[ry2]++; ry_cnt[ry3]++;
+                    n += 4u;
+                }
+                _mm512_store_si512((void *)bbuf, v_b2);
+                for (uint32_t k = 64u - (seed_len - 1u); k < 64u; k++) w = (w << 2) | (uint64_t)bbuf[k];
+                run += 64u;
+                ry_prev = ry_cur;
+                ag_prev = ag_cur;
+                bitalg_ready = 1u;
+                continue;
+            }
+#endif
             _mm512_store_si512((void *)bbuf, v_b2);
             if (bad == 0ULL) {
                 uint32_t k = 0;
@@ -596,7 +1137,7 @@ static uint32_t cli_extract_seeds_packed(
                     w = (w << 2) | (uint64_t)bbuf[k];
                     uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
                     uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                    pack_out[n++] = ((uint64_t)(i + k + 1u) << 30) | (uint64_t)((ry << 15) | ag);
+                    pack_out[n++] = ((uint64_t)(i + k + 1u - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
                     ry_cnt[ry]++;
                 }
                 run += 64u;
@@ -611,28 +1152,20 @@ static uint32_t cli_extract_seeds_packed(
                         if (run >= seed_len) {
                             uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
                             uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                            pack_out[n++] = ((uint64_t)(i + k + 1u) << 30) | (uint64_t)((ry << 15) | ag);
+                            pack_out[n++] = ((uint64_t)(i + k + 1u - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
                             ry_cnt[ry]++;
                         }
                     }
                 }
             }
-        }
-        const s8 *u2b = upper_nuc_to_bits;
-        for (; i < len; i++) {
-            int8_t b = u2b[seq[i]];
-            if (b < 0) { run = 0; w = 0; continue; }
-            w = (w << 2) | (uint64_t)(uint8_t)b;
-            run++;
-            if (run >= seed_len) {
-                uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
-                uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                pack_out[n++] = ((uint64_t)(i + 1u) << 30) | (uint64_t)((ry << 15) | ag);
-                ry_cnt[ry]++;
-            }
+#if defined(__AVX512BITALG__)
+            ry_prev = ry_cur;
+            ag_prev = ag_cur;
+            bitalg_ready = 1u;
+#endif
         }
     } else {
-        for (; i + 64u <= len; i += 64u) {
+        for (; i + 64u <= pos_end; i += 64u) {
             __m512i v_in  = _mm512_loadu_si512((const void *)(seq + i));
             __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
             __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
@@ -653,7 +1186,7 @@ static uint32_t cli_extract_seeds_packed(
                     if ((pos % step) == 0u) {
                         uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
                         uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                        pack_out[n++] = ((uint64_t)pos << 30) | (uint64_t)((ry << 15) | ag);
+                        pack_out[n++] = ((uint64_t)(pos - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
                         ry_cnt[ry]++;
                     }
                 }
@@ -671,7 +1204,7 @@ static uint32_t cli_extract_seeds_packed(
                             if ((pos % step) == 0u) {
                                 uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
                                 uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                                pack_out[n++] = ((uint64_t)pos << 30) | (uint64_t)((ry << 15) | ag);
+                                pack_out[n++] = ((uint64_t)(pos - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
                                 ry_cnt[ry]++;
                             }
                         }
@@ -679,8 +1212,24 @@ static uint32_t cli_extract_seeds_packed(
                 }
             }
         }
-        const s8 *u2b = upper_nuc_to_bits;
-        for (; i < len; i++) {
+    }
+#endif
+
+    if (step == 1u) {
+        for (; i < pos_end; i++) {
+            int8_t b = u2b[seq[i]];
+            if (b < 0) { run = 0; w = 0; continue; }
+            w = (w << 2) | (uint64_t)(uint8_t)b;
+            run++;
+            if (run >= seed_len) {
+                uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
+                uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
+                pack_out[n++] = ((uint64_t)(i + 1u - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
+                ry_cnt[ry]++;
+            }
+        }
+    } else {
+        for (; i < pos_end; i++) {
             int8_t b = u2b[seq[i]];
             if (b < 0) { run = 0; w = 0; continue; }
             w = (w << 2) | (uint64_t)(uint8_t)b;
@@ -690,7 +1239,7 @@ static uint32_t cli_extract_seeds_packed(
                 if ((pos % step) == 0u) {
                     uint32_t ry = (uint32_t)_pext_u64(w, mask_ry);
                     uint32_t ag = (uint32_t)_pext_u64(w, mask_ag);
-                    pack_out[n++] = ((uint64_t)pos << 30) | (uint64_t)((ry << 15) | ag);
+                    pack_out[n++] = ((uint64_t)(pos - pos_sub) << 30) | (uint64_t)((ry << 15) | ag);
                     ry_cnt[ry]++;
                 }
             }
@@ -750,6 +1299,12 @@ static void cli_scatter_pk32(
     }
 }
 
+static inline uint32_t cli_csr_gid(const uint64_t *csr_bm, const uint32_t *csr_rank, uint32_t key24) {
+    uint32_t w = key24 >> 6;
+    uint64_t mask = (1ULL << (key24 & 63u)) - 1ULL;
+    return csr_rank[w] + (uint32_t)__builtin_popcountll(csr_bm[w] & mask);
+}
+
 static void cli_ensure_init(FastCliEngine *ctx) {
     if (ctx->diag_tab != NULL) return;
     for (int i = 0; i < 128; i++) {
@@ -769,10 +1324,6 @@ static void cli_ensure_init(FastCliEngine *ctx) {
 
     ctx->hit_cap   = 4096u;
     ctx->hit_buf   = (CliRawHit *)cli_alloc64((size_t)ctx->hit_cap * sizeof(CliRawHit));
-
-    ctx->hits_cap  = 524288u;
-    ctx->hits_a    = (CliPackedHit *)cli_alloc64((size_t)ctx->hits_cap * sizeof(CliPackedHit));
-    ctx->hits_b    = (CliPackedHit *)cli_alloc64((size_t)ctx->hits_cap * sizeof(CliPackedHit));
 }
 
 void fast_lastz_cli_build_target(seq *target, control *p) {
@@ -782,7 +1333,9 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     if (!parse_seed_masks_and_ranks(p->hitSeed,
                                     &ctx->mask_ry, &ctx->mask_ag,
                                     &ctx->ry_bits, &ctx->ag_bits,
-                                    ctx->lz_rank, ctx->rank_to_ag_bit)) {
+                                    ctx->lz_rank, ctx->rank_to_ag_bit,
+                                    ctx->ctl_ry, ctx->ctl_ag,
+                                    &ctx->ry_mask4, &ctx->ag_mask4)) {
         ctx->active = 0;
         return;
     }
@@ -794,7 +1347,9 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
     ctx->step       = p->step;
     ctx->active     = 1;
 
-    build_dynamic_xdrop_lut(ctx, p->maskedScoring, p->xDrop);
+    int has_parts = (target->partition.p != NULL) ||
+                    (p->seq2 != NULL && p->seq2->partition.p != NULL);
+    build_dynamic_xdrop_lut(ctx, p->maskedScoring, p->xDrop, has_parts);
 
     uint32_t t_len = target->len;
     if (t_len < ctx->seed_len) {
@@ -811,26 +1366,116 @@ void fast_lastz_cli_build_target(seq *target, control *p) {
         ctx->seed_cap = nc;
     }
 
-    uint32_t n_seeds = cli_extract_seeds_packed(ctx, target->v, t_len, ctx->step, ctx->tmp_pack, ctx->ry_cur);
+    uint32_t n_seeds = cli_extract_seeds_range(ctx, target->v, 0u, t_len, 0u, ctx->step, ctx->tmp_pack, ctx->ry_cur);
     ctx->n_t_seeds = n_seeds;
     if (n_seeds == 0u) {
         ctx->t_cls_ok = 0;
+        if (ctx->seed_cap > 262144u) { free(ctx->tmp_pack); ctx->tmp_pack = NULL; ctx->seed_cap = 0; }
         return;
     }
 
-    if (n_seeds + 320u > ctx->arr_cap) {
+    if (n_seeds + 320u > ctx->pos_cap) {
         uint32_t nc = cli_next_pow2(n_seeds + 320u);
-        free(ctx->ag_arr); free(ctx->pos_arr); free(ctx->ag_next32);
-        ctx->ag_arr    = (uint16_t *)cli_alloc64((size_t)nc * sizeof(uint16_t));
-        ctx->pos_arr   = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
-        ctx->ag_next32 = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
-        ctx->arr_cap   = nc;
+        free(ctx->pos_arr);
+        ctx->pos_arr = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
+        ctx->pos_cap = nc;
     }
 
-    cli_scatter_split(ctx->tmp_pack, n_seeds, ctx->ry_buckets,
-                      ctx->ry_off, ctx->ry_cur, ctx->ag_arr, ctx->pos_arr, 1);
+    const uint32_t tot_bits = ctx->ry_bits + ctx->ag_bits;
+    ctx->use_csr = (tot_bits <= 24u && n_seeds >= ctx->ry_buckets * 32u) ? 1 : 0;
 
-    for (uint32_t i = 0; i < 256u; i++) ctx->ag_arr[n_seeds + i] = 0xFFFFu;
+    if (ctx->use_csr) {
+        // Free RY-bucket auxiliary arrays if left over from an earlier target
+        if (ctx->ag_arr)    { free(ctx->ag_arr);    ctx->ag_arr = NULL;    ctx->ag_cap = 0; }
+        if (ctx->ag_next32) { free(ctx->ag_next32); ctx->ag_next32 = NULL; ctx->next_cap = 0; }
+        if (ctx->hits_a)    { free(ctx->hits_a); free(ctx->hits_b); ctx->hits_a = ctx->hits_b = NULL; ctx->hits_cap = 0; }
+
+        uint32_t n_slots = 1u << tot_bits;
+        uint32_t n_words = (n_slots + 63u) >> 6;
+        ctx->csr_words = n_words;
+        if (n_words > ctx->csr_bm_cap) {
+            free(ctx->csr_bm);
+            ctx->csr_bm = (uint64_t *)cli_alloc64((size_t)n_words * sizeof(uint64_t));
+            ctx->csr_bm_cap = n_words;
+        }
+        if (n_words > ctx->csr_rank_cap) {
+            free(ctx->csr_rank);
+            ctx->csr_rank = (uint32_t *)cli_alloc64((size_t)n_words * sizeof(uint32_t));
+            ctx->csr_rank_cap = n_words;
+        }
+        memset(ctx->csr_bm, 0, (size_t)n_words * sizeof(uint64_t));
+
+        const uint32_t ag_b = ctx->ag_bits;
+        uint64_t * restrict bm = ctx->csr_bm;
+        const uint64_t * restrict tp = ctx->tmp_pack;
+
+        // Pass 1: mark present (ry, ag) keys in 2 MiB L3-resident bitmap
+        for (uint32_t i = 0; i < n_seeds; i++) {
+            uint64_t pk = tp[i];
+            uint32_t k24 = (((uint32_t)((pk >> 15) & 0x7FFFu)) << ag_b) | (uint32_t)(pk & 0x7FFFu);
+            bm[k24 >> 6] |= 1ULL << (k24 & 63u);
+        }
+
+        // Prefix popcount rank table
+        uint32_t G = 0;
+        uint32_t * restrict rnk = ctx->csr_rank;
+        for (uint32_t w = 0; w < n_words; w++) {
+            rnk[w] = G;
+            G += (uint32_t)__builtin_popcountll(bm[w]);
+        }
+        ctx->csr_groups = G;
+
+        if (G + 4u > ctx->csr_off_cap) {
+            uint32_t nc = cli_next_pow2(G + 4u);
+            free(ctx->csr_off);
+            ctx->csr_off = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
+            ctx->csr_off_cap = nc;
+        }
+        uint32_t * restrict coff = ctx->csr_off;
+        memset(coff, 0, (size_t)(G + 2u) * sizeof(uint32_t));
+
+        // Pass 2: count occurrences per present (ry, ag) group
+        for (uint32_t i = 0; i < n_seeds; i++) {
+            uint64_t pk = tp[i];
+            uint32_t k24 = (((uint32_t)((pk >> 15) & 0x7FFFu)) << ag_b) | (uint32_t)(pk & 0x7FFFu);
+            coff[cli_csr_gid(bm, rnk, k24) + 1u]++;
+        }
+        for (uint32_t g = 1u; g <= G; g++) coff[g] += coff[g - 1u];
+
+        // Pass 3: scatter pos1 in reverse scan order -> strictly descending pos1 per (ry, ag)!
+        uint32_t * restrict parr = ctx->pos_arr;
+        for (int32_t i = (int32_t)n_seeds - 1; i >= 0; i--) {
+            uint64_t pk = tp[i];
+            uint32_t k24 = (((uint32_t)((pk >> 15) & 0x7FFFu)) << ag_b) | (uint32_t)(pk & 0x7FFFu);
+            uint32_t gid = cli_csr_gid(bm, rnk, k24);
+            parr[coff[gid]++] = (uint32_t)(pk >> 30);
+        }
+        for (uint32_t g = G; g > 0u; g--) coff[g] = coff[g - 1u];
+        coff[0] = 0u;
+    } else {
+        if (n_seeds + 320u > ctx->ag_cap) {
+            uint32_t nc = cli_next_pow2(n_seeds + 320u);
+            free(ctx->ag_arr);
+            ctx->ag_arr = (uint16_t *)cli_alloc64((size_t)nc * sizeof(uint16_t));
+            ctx->ag_cap = nc;
+        }
+        if (n_seeds + 320u > ctx->next_cap) {
+            uint32_t nc = cli_next_pow2(n_seeds + 320u);
+            free(ctx->ag_next32);
+            ctx->ag_next32 = (uint32_t *)cli_alloc64((size_t)nc * sizeof(uint32_t));
+            ctx->next_cap  = nc;
+        }
+        cli_scatter_split(ctx->tmp_pack, n_seeds, ctx->ry_buckets,
+                          ctx->ry_off, ctx->ry_cur, ctx->ag_arr, ctx->pos_arr, 1);
+        for (uint32_t i = 0; i < 256u; i++) ctx->ag_arr[n_seeds + i] = 0xFFFFu;
+    }
+
+    // Immediately release temporary 8B/seed extraction buffer on large targets to save 64 MB - 2 GB RSS!
+    if (ctx->seed_cap > 262144u) {
+        free(ctx->tmp_pack);
+        ctx->tmp_pack = NULL;
+        ctx->seed_cap = 0;
+    }
 
     if (ctx->xdrop16_safe) {
         cli_ensure_u8(&ctx->t_cls, &ctx->t_cls_cap, t_len + 128u);
@@ -848,6 +1493,7 @@ static inline void cli_reset_diag_hash(FastCliEngine *ctx) {
     }
 }
 
+#if defined(__AVX512BW__)
 static inline void cli_hsum_pair_epi16_512(__m512i va, __m512i vb, const __m512i ones, int32_t *out_a, int32_t *out_b) {
     __m512i sa = _mm512_madd_epi16(va, ones);
     __m512i sb = _mm512_madd_epi16(vb, ones);
@@ -861,11 +1507,22 @@ static inline void cli_hsum_pair_epi16_512(__m512i va, __m512i vb, const __m512i
     *out_b = _mm_extract_epi32(s2, 2);
 }
 
-static __attribute__((noinline)) void cli_finalize_hsp_candidate(
+static inline void cli_hsum_pair_epi32_256(__m256i a2, __m256i b2, int32_t *out_a, int32_t *out_b) {
+    __m128i a1 = _mm_add_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1));
+    __m128i b1 = _mm_add_epi32(_mm256_castsi256_si128(b2), _mm256_extracti128_si256(b2, 1));
+    __m128i s1 = _mm_add_epi32(_mm_unpacklo_epi64(a1, b1), _mm_unpackhi_epi64(a1, b1));
+    __m128i s2 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0xB1));
+    *out_a = _mm_cvtsi128_si32(s2);
+    *out_b = _mm_extract_epi32(s2, 2);
+}
+#endif
+
+static inline int cli_eval_hsp_candidate(
     const u8 *t_v, const u8 *q_v,
     uint32_t pos1, uint32_t pos2, int32_t diag,
     uint32_t stop_l_pos, uint32_t stop_r_pos,
-    hitprocinfo *hp
+    const hitprocinfo *hp,
+    uint32_t *out_p1, uint32_t *out_p2, uint32_t *out_len, score *out_sim
 ) {
     const score xDrop = hp->xDrop;
     const scorerow *sub = hp->scoring->sub;
@@ -889,7 +1546,7 @@ static __attribute__((noinline)) void cli_finalize_hsp_candidate(
     uint32_t rightLen = (uint32_t)(rst - (t_v + pos1));
 
     score similarity = leftScore + rightScore;
-    if (similarity < hp->hspThreshold.s) return;
+    if (similarity < hp->hspThreshold.s) return 0;
 
     uint32_t hsp_pos1 = pos1 + rightLen;
     uint32_t hsp_pos2 = (uint32_t)((int32_t)hsp_pos1 - diag);
@@ -900,8 +1557,27 @@ static __attribute__((noinline)) void cli_finalize_hsp_candidate(
                            (u8 *)(q_v + hsp_pos2 - hsp_len),
                            (int)hsp_len);
         similarity = (score)(similarity * q);
-        if (similarity < hp->hspThreshold.s) return;
+        if (similarity < hp->hspThreshold.s) return 0;
     }
+
+    *out_p1  = hsp_pos1;
+    *out_p2  = hsp_pos2;
+    *out_len = hsp_len;
+    *out_sim = similarity;
+    return 1;
+}
+
+static __attribute__((noinline)) void cli_finalize_hsp_candidate(
+    const u8 *t_v, const u8 *q_v,
+    uint32_t pos1, uint32_t pos2, int32_t diag,
+    uint32_t stop_l_pos, uint32_t stop_r_pos,
+    hitprocinfo *hp
+) {
+    uint32_t hsp_pos1, hsp_pos2, hsp_len;
+    score similarity;
+    if (!cli_eval_hsp_candidate(t_v, q_v, pos1, pos2, diag, stop_l_pos, stop_r_pos,
+                                hp, &hsp_pos1, &hsp_pos2, &hsp_len, &similarity))
+        return;
 
     if (hp->anchors != NULL && *(hp->anchors) != NULL) {
         (*(hp->anchors))->haveScores = true;
@@ -961,7 +1637,7 @@ static __attribute__((noinline)) void cli_process_seed_hit_scalar(
     }
 }
 
-// Parameterized zero-call leaf AVX-512BW X-drop batch kernel (works for ANY 2 <= seed_len <= 31 and ANY 8-class matrix!)
+// Parameterized zero-call leaf SIMD X-drop batch kernel (AVX-512BW+VBMI+VNNI / AVX-512BW / AVX2)
 static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
     uint64_t * restrict diag_tab,
     uint32_t ep,
@@ -969,13 +1645,16 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
     score xDrop,
     score hsp_s,
     int32_t max_sub,
+    int xdrop8_safe,
     const int16_t * restrict msub64,
+    const int8_t  * restrict msub8,
     const u8 * restrict t_cls, uint32_t t_len,
     const u8 * restrict q_cls, uint32_t q_len,
     const CliPackedHit * restrict sorted, uint32_t n_hits,
     uint32_t * restrict cur_h,
     CliHspCand * restrict cand_buf
 ) {
+#if defined(__AVX512BW__)
     static const int16_t idx_c02_arr[32] __attribute__((aligned(64))) = {
          0, 0, 0, 0, 0, 0, 0, 0,  7, 7, 7, 7, 7, 7, 7, 7,
          0, 0, 0, 0, 0, 0, 0, 0, 23,23,23,23,23,23,23,23};
@@ -991,6 +1670,13 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
     const __m512i v_zero    = _mm512_setzero_si512();
     const __m512i v_xdrop16 = _mm512_set1_epi16((int16_t)xDrop);
     const __m512i v_ones    = _mm512_set1_epi16(1);
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+    const __mmask64 nonseed64 = 0xFFFFFFFFULL | (((uint64_t)(uint32_t)nonseed_l0) << 32);
+    const __m512i v_sub8      = _mm512_load_si512((const void *)msub8);
+    const __m512i v_ones_u8   = _mm512_set1_epi8(1);
+#else
+    (void)xdrop8_safe; (void)msub8;
+#endif
 
     uint32_t n_cand = 0;
     uint32_t h = *cur_h;
@@ -1029,23 +1715,41 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
                                           _mm256_loadu_si256((const __m256i *)(q_cls + pos2)));
             __m512i v_p = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vr8), v_sub_hi);
 
-            __m256i vl1_8 = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(t_cls + pos1 - 64u)),
-                                            _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - 64u)));
-            __m256i vl0_8 = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(t_cls + pos1 - 32u)),
-                                            _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - 32u)));
+            int32_t m_ub_64, drop64;
+            __m512i v_l0 = v_zero, v_l1 = v_zero;
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+            __m512i vs8 = v_zero;
+            __m256i vp_hi = _mm256_setzero_si256(), vd_hi = _mm256_setzero_si256();
+            if (__builtin_expect(xdrop8_safe, 1)) {
+                __m512i vl64 = _mm512_or_si512(_mm512_loadu_si512((const void *)(t_cls + pos1 - 64u)),
+                                               _mm512_loadu_si512((const void *)(q_cls + pos2 - 64u)));
+                vs8 = _mm512_permutexvar_epi8(vl64, v_sub8);
+                __m512i vp32 = _mm512_dpbusd_epi32(v_zero, v_ones_u8, _mm512_max_epi8(vs8, v_zero));
+                __m512i vd32 = _mm512_dpbusd_epi32(v_zero, v_ones_u8, _mm512_maskz_mov_epi8(nonseed64, vs8));
+                vp_hi = _mm512_extracti64x4_epi64(vp32, 1);
+                vd_hi = _mm512_extracti64x4_epi64(vd32, 1);
+                cli_hsum_pair_epi32_256(_mm256_add_epi32(_mm512_castsi512_si256(vp32), vp_hi),
+                                        _mm256_add_epi32(_mm512_castsi512_si256(vd32), vd_hi),
+                                        &m_ub_64, &drop64);
+            } else
+#endif
+            {
+                __m256i vl1_8 = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(t_cls + pos1 - 64u)),
+                                                _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - 64u)));
+                __m256i vl0_8 = _mm256_or_si256(_mm256_loadu_si256((const __m256i *)(t_cls + pos1 - 32u)),
+                                                _mm256_loadu_si256((const __m256i *)(q_cls + pos2 - 32u)));
+                v_l1 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl1_8), v_sub_hi);
+                v_l0 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl0_8), v_sub_hi);
+                __m512i v_pos64 = _mm512_adds_epi16(_mm512_max_epi16(v_l0, v_zero), _mm512_max_epi16(v_l1, v_zero));
+                __m512i v_drp64 = _mm512_adds_epi16(_mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_l1);
+                cli_hsum_pair_epi16_512(v_pos64, v_drp64, v_ones, &m_ub_64, &drop64);
+            }
 
             v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 2));
             v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 4));
             v_p = _mm512_adds_epi16(v_p, _mm512_bslli_epi128(v_p, 8));
-
-            __m512i v_l1 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl1_8), v_sub_hi);
-            __m512i v_l0 = _mm512_permutex2var_epi16(v_sub_lo, _mm512_cvtepu8_epi16(vl0_8), v_sub_hi);
-
             v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_p));
             v_p = _mm512_adds_epi16(v_p, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_p));
-
-            __m512i v_pos64 = _mm512_adds_epi16(_mm512_max_epi16(v_l0, v_zero), _mm512_max_epi16(v_l1, v_zero));
-            __m512i v_drp64 = _mm512_adds_epi16(_mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_l1);
 
             __m512i v_m = _mm512_max_epi16(v_p, v_zero);
             v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 2));
@@ -1053,9 +1757,6 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
             v_m = _mm512_max_epi16(v_m, _mm512_bslli_epi128(v_m, 8));
             v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFF00FF00u, v_idx_c02, v_m));
             v_m = _mm512_max_epi16(v_m, _mm512_maskz_permutexvar_epi16(0xFFFF0000u, v_idx_c1,  v_m));
-
-            int32_t m_ub_64, drop64;
-            cli_hsum_pair_epi16_512(v_pos64, v_drp64, v_ones, &m_ub_64, &drop64);
 
             __mmask32 dropped = _mm512_cmplt_epi16_mask(v_p, _mm512_subs_epi16(v_m, v_xdrop16));
             int16_t m31 = (int16_t)_mm_extract_epi16(_mm512_extracti32x4_epi32(v_m, 3), 7);
@@ -1133,17 +1834,33 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
             if (drop64 < -xDrop && m_ub_64 < need_left) continue;
             if (m_ub_64 >= need_left) {
                 int32_t pos0, drop0;
-                cli_hsum_pair_epi16_512(_mm512_max_epi16(v_l0, v_zero),
-                                        _mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_ones, &pos0, &drop0);
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+                if (__builtin_expect(xdrop8_safe, 1)) {
+                    cli_hsum_pair_epi32_256(vp_hi, vd_hi, &pos0, &drop0);
+                } else
+#endif
+                {
+                    cli_hsum_pair_epi16_512(_mm512_max_epi16(v_l0, v_zero),
+                                            _mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_ones, &pos0, &drop0);
+                }
                 if (pos0 >= need_left) goto emit_cand;
                 if (drop0 < -xDrop) continue;
                 goto emit_cand;
             }
 
-            int32_t s_prev = _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l0, v_ones))
-                           + _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l1, v_ones));
-            int32_t d_seed = _mm512_reduce_add_epi32(_mm512_madd_epi16(_mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_ones))
-                           + _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l1, v_ones));
+            int32_t s_prev, d_seed;
+#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__)
+            if (__builtin_expect(xdrop8_safe, 1)) {
+                s_prev = _mm512_reduce_add_epi32(_mm512_dpbusd_epi32(v_zero, v_ones_u8, vs8));
+                d_seed = drop64;
+            } else
+#endif
+            {
+                s_prev = _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l0, v_ones))
+                       + _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l1, v_ones));
+                d_seed = _mm512_reduce_add_epi32(_mm512_madd_epi16(_mm512_maskz_mov_epi16(nonseed_l0, v_l0), v_ones))
+                       + _mm512_reduce_add_epi32(_mm512_madd_epi16(v_l1, v_ones));
+            }
             int32_t s_seed = s_prev - d_seed;
             int32_t m_lb   = s_seed > 0 ? s_seed : 0;
             if (s_prev > m_lb) m_lb = s_prev;
@@ -1247,6 +1964,7 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
         cand_buf[n_cand].pos2       = pos2;
         cand_buf[n_cand].stop_l_pos = stop_l_pos;
         cand_buf[n_cand].stop_r_pos = stop_r_pos;
+        cand_buf[n_cand].hit_idx    = h;
         n_cand++;
         if (__builtin_expect(n_cand == CLI_HSP_CAND_BATCH, 0)) {
             h++;
@@ -1257,6 +1975,115 @@ static __attribute__((noinline)) uint32_t cli_run_xdrop_batch_leaf(
 
     *cur_h = h;
     return n_cand;
+
+#else // AVX2 + BMI2 16-lane Kogge-Stone int16 X-drop batch kernel
+    (void)xdrop8_safe; (void)msub8;
+    const __m256i v_zero    = _mm256_setzero_si256();
+    const __m256i v_xdrop16 = _mm256_set1_epi16((int16_t)xDrop);
+    const __m128i v_bcast7  = _mm_set1_epi16(0x0F0E);
+    int16_t sc_tmp[16] __attribute__((aligned(32)));
+    int16_t m_tmp[16]  __attribute__((aligned(32)));
+
+    uint32_t n_cand = 0;
+    uint32_t h = *cur_h;
+
+    for (; h < n_hits; h++) {
+        uint32_t pos1 = sorted[h].pos1;
+        uint32_t pos2 = sorted[h].key >> 4;
+        int32_t  diag = (int32_t)pos1 - (int32_t)pos2;
+        uint32_t hDiag = ((uint32_t)diag) & CLI_DIAG_HASH_MASK;
+
+        uint64_t entry = diag_tab[hDiag];
+        uint32_t oldDiagEnd = ((uint32_t)(entry >> 32) == ep) ? (uint32_t)entry : 0u;
+        if (oldDiagEnd > pos2 - seed_len) continue;
+
+        int32_t  block2     = (int32_t)oldDiagEnd;
+        uint32_t stop_l_pos = (block2 + diag > 0) ? (uint32_t)(block2 + diag) : 0u;
+        uint32_t max_left   = pos1 - stop_l_pos;
+        int32_t  rlim       = (int32_t)q_len + diag;
+        uint32_t stop_r_pos = ((int32_t)t_len <= rlim) ? t_len : (uint32_t)rlim;
+        uint32_t max_right  = stop_r_pos - pos1;
+
+        score rightScore = 0;
+        uint32_t rightScanned = 0;
+        int32_t rel0 = 0;
+        uint32_t sc = 0;
+        while (sc + 16u <= max_right) {
+            const u8 *tc = t_cls + pos1 + sc;
+            const u8 *qc = q_cls + pos2 + sc;
+            for (int k = 0; k < 16; k++) sc_tmp[k] = msub64[tc[k] | qc[k]];
+            __m256i v_p = _mm256_load_si256((const __m256i *)sc_tmp);
+            v_p = _mm256_adds_epi16(v_p, _mm256_bslli_epi128(v_p, 2));
+            v_p = _mm256_adds_epi16(v_p, _mm256_bslli_epi128(v_p, 4));
+            v_p = _mm256_adds_epi16(v_p, _mm256_bslli_epi128(v_p, 8));
+            __m128i c7 = _mm_shuffle_epi8(_mm256_castsi256_si128(v_p), v_bcast7);
+            v_p = _mm256_adds_epi16(v_p, _mm256_inserti128_si256(v_zero, c7, 1));
+            v_p = _mm256_adds_epi16(v_p, _mm256_set1_epi16((int16_t)rel0));
+
+            __m256i v_m = _mm256_max_epi16(v_p, v_zero);
+            v_m = _mm256_max_epi16(v_m, _mm256_bslli_epi128(v_m, 2));
+            v_m = _mm256_max_epi16(v_m, _mm256_bslli_epi128(v_m, 4));
+            v_m = _mm256_max_epi16(v_m, _mm256_bslli_epi128(v_m, 8));
+            __m128i m7 = _mm_shuffle_epi8(_mm256_castsi256_si128(v_m), v_bcast7);
+            v_m = _mm256_max_epi16(v_m, _mm256_inserti128_si256(v_zero, m7, 1));
+
+            uint32_t dr = (uint32_t)_mm256_movemask_epi8(
+                _mm256_cmpgt_epi16(_mm256_subs_epi16(v_m, v_xdrop16), v_p));
+            if (dr != 0u) {
+                int stop_k = __builtin_ctz(dr) >> 1;
+                _mm256_store_si256((__m256i *)m_tmp, v_m);
+                rightScore += (score)m_tmp[stop_k];
+                rightScanned = sc + (uint32_t)stop_k + 1u;
+                goto avx2_r_done;
+            }
+            int16_t mb  = (int16_t)_mm256_extract_epi16(v_m, 15);
+            int16_t p15 = (int16_t)_mm256_extract_epi16(v_p, 15);
+            rightScore += (score)mb;
+            rel0 = (int32_t)p15 - (int32_t)mb;
+            sc += 16u;
+        }
+        {
+            score runScore = rightScore + rel0;
+            while (sc < max_right && runScore >= rightScore - xDrop) {
+                runScore += msub64[t_cls[pos1 + sc] | q_cls[pos2 + sc]];
+                sc++;
+                if (runScore > rightScore) rightScore = runScore;
+            }
+            rightScanned = sc;
+        }
+        avx2_r_done:;
+        uint32_t extent = (uint32_t)((int32_t)(pos1 + rightScanned) - diag);
+        if (extent > oldDiagEnd || (uint32_t)(entry >> 32) != ep) {
+            diag_tab[hDiag] = ((uint64_t)ep << 32) | (uint64_t)(extent > oldDiagEnd ? extent : oldDiagEnd);
+        }
+        score need_left = hsp_s - rightScore;
+        if (need_left <= 0) goto avx2_emit;
+        if ((int64_t)max_left * (int64_t)max_sub < (int64_t)need_left) continue;
+        score runS = 0, bestS = 0;
+        for (uint32_t lsc = 0; lsc < max_left && runS >= bestS - xDrop; lsc++) {
+            runS += msub64[t_cls[pos1 - 1u - lsc] | q_cls[pos2 - 1u - lsc]];
+            if (runS > bestS) {
+                bestS = runS;
+                if (bestS >= need_left) goto avx2_emit;
+            }
+        }
+        continue;
+
+    avx2_emit:
+        cand_buf[n_cand].pos1       = pos1;
+        cand_buf[n_cand].pos2       = pos2;
+        cand_buf[n_cand].stop_l_pos = stop_l_pos;
+        cand_buf[n_cand].stop_r_pos = stop_r_pos;
+        cand_buf[n_cand].hit_idx    = h;
+        n_cand++;
+        if (__builtin_expect(n_cand == CLI_HSP_CAND_BATCH, 0)) {
+            h++;
+            break;
+        }
+    }
+    *cur_h = h;
+    return n_cand;
+#endif
 }
 
 static CliPackedHit *cli_radix_sort_hits(CliPackedHit *a, CliPackedHit *b, uint32_t n, uint32_t max_key) {
@@ -1335,29 +2162,635 @@ static CliPackedHit *cli_radix_sort_hits(CliPackedHit *a, CliPackedHit *b, uint3
     return src;
 }
 
-// Unified generalized Stage-2 join supporting:
-// - ANY ry_buckets <= 32768, ANY ag_bits <= 15
-// - BOTH with_trans == 1 (VPTESTNMW + exact transFlips lz_rank) AND with_trans == 0 (VPCMPEQW)
-// - BOTH packed q_pk32 (single stream) AND split (q_ag_arr + q_pos_arr for whole-chromosome queries!)
-// - Pinned ZMM tiers for tn <= 256 AND L1d bitmap + linked-list exact-order probe for tn > 256!
-static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx, int use_pk32) {
+// ============================================================================
+// 4. Zero-Sort CSR Streaming Search (Single-Thread & Exact Multi-Thread!)
+// ============================================================================
+
+static inline void cli_flush_stream_hits(
+    FastCliEngine *ctx,
+    const u8 *t_v, const u8 *t_cls, uint32_t t_len,
+    const u8 *q_v, const u8 *q_cls, uint32_t q_len,
+    uint32_t n_hits,
+    hitprocinfo *hp
+) {
+    if (n_hits == 0u) return;
+    if (t_cls != NULL && q_len < (1u << 28)) {
+        uint32_t cur_h = 0;
+        while (cur_h < n_hits) {
+            uint32_t nc = cli_run_xdrop_batch_leaf(
+                ctx->diag_tab, ctx->cur_epoch, ctx->seed_len,
+                hp->xDrop, hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe,
+                ctx->msub64, ctx->msub8,
+                t_cls, t_len, q_cls, q_len,
+                ctx->stream_hits, n_hits, &cur_h, ctx->cand_buf);
+            for (uint32_t c = 0; c < nc; c++) {
+                CliHspCand hc = ctx->cand_buf[c];
+                cli_finalize_hsp_candidate(t_v, q_v,
+                                           hc.pos1, hc.pos2,
+                                           (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                           hc.stop_l_pos, hc.stop_r_pos, hp);
+            }
+        }
+    } else {
+        for (uint32_t h = 0; h < n_hits; h++) {
+            cli_process_seed_hit_scalar(ctx, t_v, t_len, q_v, q_len,
+                                        ctx->stream_hits[h].pos1,
+                                        ctx->stream_hits[h].key >> 4, hp);
+        }
+    }
+}
+
+static void cli_search_csr_st(
+    FastCliEngine *ctx,
+    const u8 *t_v, const u8 *t_cls, uint32_t t_len,
+    const u8 *q_v, const u8 *q_cls, uint32_t q_len,
+    hitprocinfo *hp
+) {
+    cli_reset_diag_hash(ctx);
+    cli_ensure_stream(ctx, CLI_STREAM_BATCH * 2u);
+
+    const uint32_t seed_len   = ctx->seed_len;
+    const uint32_t ag_bits    = ctx->ag_bits;
+    const uint32_t with_trans = ctx->with_trans;
+    const uint64_t mask_ry    = ctx->mask_ry;
+    const uint64_t mask_ag    = ctx->mask_ag;
+    const uint64_t * restrict bm   = ctx->csr_bm;
+    const uint32_t * restrict rnk  = ctx->csr_rank;
+    const uint32_t * restrict coff = ctx->csr_off;
+    const uint32_t * restrict parr = ctx->pos_arr;
+    const uint16_t * restrict r2b  = ctx->rank_to_ag_bit;
+
+    uint32_t n_sh = 0;
+
+#define CSR_PROBE_ONE(ry_val, qag_val, pos2_val) \
+    do { \
+        uint32_t _ry_sh = (uint32_t)(ry_val) << ag_bits; \
+        uint32_t _qag   = (uint32_t)(qag_val); \
+        uint32_t _p2sh  = (uint32_t)(pos2_val) << 4; \
+        uint32_t _k0    = _ry_sh | _qag; \
+        if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) { \
+            uint32_t _g = cli_csr_gid(bm, rnk, _k0); \
+            uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+            if (__builtin_expect(n_sh + (_e - _b) > ctx->stream_cap, 0)) \
+                cli_ensure_stream(ctx, n_sh + (_e - _b) + 4096u); \
+            CliPackedHit * restrict _sh = ctx->stream_hits; \
+            for (uint32_t _x = _b; _x < _e; _x++) { \
+                _sh[n_sh].key  = _p2sh; \
+                _sh[n_sh].pos1 = parr[_x]; \
+                n_sh++; \
+            } \
+        } \
+        if (with_trans == 1u) { \
+            for (uint32_t _r = 0; _r < ag_bits; _r++) { \
+                uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]); \
+                if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) { \
+                    uint32_t _g = cli_csr_gid(bm, rnk, _kt); \
+                    uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+                    if (__builtin_expect(n_sh + (_e - _b) > ctx->stream_cap, 0)) \
+                        cli_ensure_stream(ctx, n_sh + (_e - _b) + 4096u); \
+                    CliPackedHit * restrict _sh = ctx->stream_hits; \
+                    for (uint32_t _x = _b; _x < _e; _x++) { \
+                        _sh[n_sh].key  = _p2sh; \
+                        _sh[n_sh].pos1 = parr[_x]; \
+                        n_sh++; \
+                    } \
+                } \
+            } \
+        } \
+        if (__builtin_expect(n_sh >= CLI_STREAM_BATCH, 0)) { \
+            cli_flush_stream_hits(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, n_sh, hp); \
+            n_sh = 0; \
+        } \
+    } while (0)
+
+    uint64_t w = 0;
+    uint32_t run = 0;
+    uint32_t i = 0;
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+    const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+    uint8_t bbuf[64] __attribute__((aligned(64)));
+#if defined(__AVX512BITALG__)
+    const __m512i v_bit0   = _mm512_set1_epi8(1);
+    const __m512i v_bit1   = _mm512_set1_epi8(2);
+    const __m512i v_ctl_ry = _mm512_load_si512((const void *)ctx->ctl_ry);
+    const __m512i v_ctl_ag = _mm512_load_si512((const void *)ctx->ctl_ag);
+    const uint64_t rym4    = ctx->ry_mask4;
+    const uint64_t agm4    = ctx->ag_mask4;
+    static const uint64_t sh_init[8] __attribute__((aligned(64))) = { 0,0, 1,1, 2,2, 3,3 };
+    const __m512i v_sh0 = _mm512_load_si512((const void *)sh_init);
+    const __m512i v_sh4 = _mm512_set1_epi64(4);
+    uint64_t ry_prev = 0, ag_prev = 0;
+#endif
+
+    for (; i + 64u <= q_len; i += 64u) {
+        __m512i v_in  = _mm512_loadu_si512((const void *)(q_v + i));
+        __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
+        __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
+        if (bad == 0xFFFFFFFFFFFFFFFFULL) {
+            run = 0; w = 0;
+#if defined(__AVX512BITALG__)
+            ry_prev = 0; ag_prev = 0;
+#endif
+            continue;
+        }
+#if defined(__AVX512BITALG__)
+        uint64_t ry_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit0);
+        uint64_t ag_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit1);
+        if (bad == 0ULL && run >= 32u) {
+            uint64_t ry_lo = (ry_prev >> 32) | (ry_cur << 32);
+            uint64_t ag_lo = (ag_prev >> 32) | (ag_cur << 32);
+            __m512i v_ry_lo = _mm512_set1_epi64((long long)ry_lo);
+            __m512i v_ag_lo = _mm512_set1_epi64((long long)ag_lo);
+            __m512i v_sh = v_sh0;
+            for (uint32_t k = 0; k < 32u; k += 4u) {
+                uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_lo, v_sh), v_ctl_ry) & rym4;
+                uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_lo, v_sh), v_ctl_ag) & agm4;
+                v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                CSR_PROBE_ONE(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                CSR_PROBE_ONE((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                CSR_PROBE_ONE((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                CSR_PROBE_ONE(r4 >> 48,             a4 >> 48,             i + k + 4u);
+            }
+            __m512i v_ry_hi = _mm512_set1_epi64((long long)ry_cur);
+            __m512i v_ag_hi = _mm512_set1_epi64((long long)ag_cur);
+            v_sh = v_sh0;
+            for (uint32_t k = 32u; k < 64u; k += 4u) {
+                uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_hi, v_sh), v_ctl_ry) & rym4;
+                uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_hi, v_sh), v_ctl_ag) & agm4;
+                v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                CSR_PROBE_ONE(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                CSR_PROBE_ONE((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                CSR_PROBE_ONE((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                CSR_PROBE_ONE(r4 >> 48,             a4 >> 48,             i + k + 4u);
+            }
+            _mm512_store_si512((void *)bbuf, v_b2);
+            for (uint32_t k = 64u - (seed_len - 1u); k < 64u; k++) w = (w << 2) | (uint64_t)bbuf[k];
+            run += 64u;
+            ry_prev = ry_cur;
+            ag_prev = ag_cur;
+            continue;
+        }
+#endif
+        _mm512_store_si512((void *)bbuf, v_b2);
+        if (bad == 0ULL) {
+            uint32_t k = 0;
+            if (run < seed_len - 1u) {
+                uint32_t need = (seed_len - 1u) - run;
+                for (; k < need; k++) w = (w << 2) | (uint64_t)bbuf[k];
+            }
+            for (; k < 64u; k++) {
+                w = (w << 2) | (uint64_t)bbuf[k];
+                CSR_PROBE_ONE(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+            }
+            run += 64u;
+        } else {
+            uint64_t bm_bad = (uint64_t)bad;
+            for (uint32_t k = 0; k < 64u; k++) {
+                if ((bm_bad >> k) & 1ULL) {
+                    run = 0; w = 0;
+                } else {
+                    w = (w << 2) | (uint64_t)bbuf[k];
+                    run++;
+                    if (run >= seed_len) {
+                        CSR_PROBE_ONE(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                    }
+                }
+            }
+        }
+#if defined(__AVX512BITALG__)
+        ry_prev = ry_cur;
+        ag_prev = ag_cur;
+#endif
+    }
+#endif
+
+    const s8 *u2b = upper_nuc_to_bits;
+    for (; i < q_len; i++) {
+        int8_t b = u2b[q_v[i]];
+        if (b < 0) { run = 0; w = 0; continue; }
+        w = (w << 2) | (uint64_t)(uint8_t)b;
+        run++;
+        if (run >= seed_len) {
+            CSR_PROBE_ONE(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + 1u);
+        }
+    }
+
+    if (n_sh > 0u) {
+        cli_flush_stream_hits(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, n_sh, hp);
+    }
+#undef CSR_PROBE_ONE
+}
+
+// ---------- Deterministic Multi-Threaded CSR Search (Exact hDiag-Cacheline Partitioning) ----------
+typedef struct {
+    uint32_t pos1;
+    uint32_t pos2;
+    uint32_t ord_lo;
+} MtDiagHit;
+
+typedef struct {
+    MtDiagHit *data;
+    uint32_t   len;
+    uint32_t   cap;
+} MtHitVec;
+
+typedef struct {
+    uint64_t ord;
+    uint32_t hsp_pos1;
+    uint32_t hsp_pos2;
+    uint32_t hsp_len;
+    score    sim;
+} MtHspOut;
+
+typedef struct {
+    MtHspOut *data;
+    uint32_t  len;
+    uint32_t  cap;
+} MtHspVec;
+
+static inline void mt_hitvec_push(MtHitVec *v, uint32_t pos1, uint32_t pos2, uint32_t ord_lo) {
+    if (__builtin_expect(v->len >= v->cap, 0)) {
+        uint32_t nc = v->cap ? v->cap * 2u : 4096u;
+        v->data = (MtDiagHit *)realloc(v->data, (size_t)nc * sizeof(MtDiagHit));
+        if (!v->data) { perror("realloc MtHitVec"); exit(1); }
+        v->cap = nc;
+    }
+    v->data[v->len].pos1   = pos1;
+    v->data[v->len].pos2   = pos2;
+    v->data[v->len].ord_lo = ord_lo;
+    v->len++;
+}
+
+static inline void mt_hspvec_push(MtHspVec *v, uint64_t ord, uint32_t p1, uint32_t p2, uint32_t len, score sim) {
+    if (__builtin_expect(v->len >= v->cap, 0)) {
+        uint32_t nc = v->cap ? v->cap * 2u : 256u;
+        v->data = (MtHspOut *)realloc(v->data, (size_t)nc * sizeof(MtHspOut));
+        if (!v->data) { perror("realloc MtHspVec"); exit(1); }
+        v->cap = nc;
+    }
+    v->data[v->len].ord      = ord;
+    v->data[v->len].hsp_pos1 = p1;
+    v->data[v->len].hsp_pos2 = p2;
+    v->data[v->len].hsp_len  = len;
+    v->data[v->len].sim      = sim;
+    v->len++;
+}
+
+static int cmp_mt_hsp_ord(const void *pa, const void *pb) {
+    uint64_t a = ((const MtHspOut *)pa)->ord;
+    uint64_t b = ((const MtHspOut *)pb)->ord;
+    return (a < b) ? -1 : ((a > b) ? 1 : 0);
+}
+
+typedef struct {
+    FastCliEngine    *ctx;
+    const u8         *t_v;
+    const u8         *t_cls;
+    uint32_t          t_len;
+    const u8         *q_v;
+    const u8         *q_cls;
+    uint32_t          q_len;
+    hitprocinfo      *hp;
+    int               nth;
+    pthread_barrier_t bar;
+    MtHitVec          outbox[CLI_MAX_THREADS][CLI_MAX_THREADS];
+    MtHspVec          whsps[CLI_MAX_THREADS];
+    MtHspOut         *merge_buf;
+    uint32_t          merge_cap;
+} MtCsrShared;
+
+typedef struct {
+    int          tid;
+    MtCsrShared *sh;
+} MtCsrWorkerArg;
+
+static void *cli_csr_mt_worker(void *arg) {
+    MtCsrWorkerArg *wa = (MtCsrWorkerArg *)arg;
+    const int tid      = wa->tid;
+    MtCsrShared *sh    = wa->sh;
+    FastCliEngine *ctx = sh->ctx;
+
+    const uint32_t nth        = (uint32_t)sh->nth;
+    const uint32_t seed_len   = ctx->seed_len;
+    const uint32_t ag_bits    = ctx->ag_bits;
+    const uint32_t with_trans = ctx->with_trans;
+    const uint64_t mask_ry    = ctx->mask_ry;
+    const uint64_t mask_ag    = ctx->mask_ag;
+    const uint64_t * restrict bm   = ctx->csr_bm;
+    const uint32_t * restrict rnk  = ctx->csr_rank;
+    const uint32_t * restrict coff = ctx->csr_off;
+    const uint32_t * restrict parr = ctx->pos_arr;
+    const uint16_t * restrict r2b  = ctx->rank_to_ag_bit;
+    const u8 *q_v   = sh->q_v;
+    const uint32_t q_len = sh->q_len;
+    const s8 *u2b   = upper_nuc_to_bits;
+
+    CliPackedHit *batch_hits = (CliPackedHit *)cli_alloc64(CLI_HSP_CAND_BATCH * sizeof(CliPackedHit));
+    uint64_t     *batch_ord  = (uint64_t *)cli_alloc64(CLI_HSP_CAND_BATCH * sizeof(uint64_t));
+    CliHspCand   *local_cand = (CliHspCand *)cli_alloc64(CLI_HSP_CAND_BATCH * sizeof(CliHspCand));
+
+    for (uint32_t st_beg = seed_len - 1u; st_beg < q_len; ) {
+        uint32_t st_end = (st_beg + CLI_MT_SUPER_TILE < q_len) ? (st_beg + CLI_MT_SUPER_TILE) : q_len;
+        uint32_t span   = st_end - st_beg;
+
+        // 1. Phase 1: Scan slice [c_beg, c_end) and partition hits by 64B diag_tab cacheline owner
+        for (uint32_t w = 0; w < nth; w++) sh->outbox[tid][w].len = 0;
+
+        uint32_t c_beg = st_beg + (uint32_t)(((uint64_t)tid * span) / nth);
+        uint32_t c_end = st_beg + (uint32_t)(((uint64_t)(tid + 1u) * span) / nth);
+
+        if (c_beg < c_end) {
+            uint64_t w = 0;
+            uint32_t run = 0;
+            uint32_t ord_lo = 0;
+            uint32_t i = (c_beg >= seed_len - 1u) ? (c_beg - (seed_len - 1u)) : 0u;
+            for (; i < c_beg; i++) {
+                int8_t b = u2b[q_v[i]];
+                if (b < 0) { run = 0; w = 0; }
+                else       { w = (w << 2) | (uint64_t)(uint8_t)b; run++; }
+            }
+
+            MtHitVec *my_out = sh->outbox[tid];
+
+#define MT_CSR_EMIT(ry_val, qag_val, pos2_val) \
+    do { \
+        uint32_t _ry_sh = (uint32_t)(ry_val) << ag_bits; \
+        uint32_t _qag   = (uint32_t)(qag_val); \
+        uint32_t _p2    = (uint32_t)(pos2_val); \
+        uint32_t _k0    = _ry_sh | _qag; \
+        if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) { \
+            uint32_t _g = cli_csr_gid(bm, rnk, _k0); \
+            uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+            for (uint32_t _x = _b; _x < _e; _x++) { \
+                uint32_t _p1 = parr[_x]; \
+                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
+                uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                mt_hitvec_push(&my_out[_ow], _p1, _p2, ord_lo++); \
+            } \
+        } \
+        if (with_trans == 1u) { \
+            for (uint32_t _r = 0; _r < ag_bits; _r++) { \
+                uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]); \
+                if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) { \
+                    uint32_t _g = cli_csr_gid(bm, rnk, _kt); \
+                    uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+                    for (uint32_t _x = _b; _x < _e; _x++) { \
+                        uint32_t _p1 = parr[_x]; \
+                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
+                        uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                        mt_hitvec_push(&my_out[_ow], _p1, _p2, ord_lo++); \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+            const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+            const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+            uint8_t bbuf[64] __attribute__((aligned(64)));
+            for (; i + 64u <= c_end; i += 64u) {
+                __m512i v_in  = _mm512_loadu_si512((const void *)(q_v + i));
+                __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
+                __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
+                if (bad == 0xFFFFFFFFFFFFFFFFULL) { run = 0; w = 0; continue; }
+                _mm512_store_si512((void *)bbuf, v_b2);
+                if (bad == 0ULL) {
+                    uint32_t k = 0;
+                    if (run < seed_len - 1u) {
+                        uint32_t need = (seed_len - 1u) - run;
+                        for (; k < need; k++) w = (w << 2) | (uint64_t)bbuf[k];
+                    }
+                    for (; k < 64u; k++) {
+                        w = (w << 2) | (uint64_t)bbuf[k];
+                        MT_CSR_EMIT(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                    }
+                    run += 64u;
+                } else {
+                    uint64_t bm_bad = (uint64_t)bad;
+                    for (uint32_t k = 0; k < 64u; k++) {
+                        if ((bm_bad >> k) & 1ULL) { run = 0; w = 0; }
+                        else {
+                            w = (w << 2) | (uint64_t)bbuf[k];
+                            run++;
+                            if (run >= seed_len) MT_CSR_EMIT(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                        }
+                    }
+                }
+            }
+#endif
+            for (; i < c_end; i++) {
+                int8_t b = u2b[q_v[i]];
+                if (b < 0) { run = 0; w = 0; continue; }
+                w = (w << 2) | (uint64_t)(uint8_t)b;
+                run++;
+                if (run >= seed_len) {
+                    MT_CSR_EMIT(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + 1u);
+                }
+            }
+#undef MT_CSR_EMIT
+        }
+
+        pthread_barrier_wait(&sh->bar);
+
+        // 2. Phase 2: Process all hits in outbox[0 .. nth-1][tid] in exact chronological pos2 order!
+        MtHspVec *my_hsps = &sh->whsps[tid];
+        my_hsps->len = 0;
+        uint32_t nb = 0;
+
+        for (uint32_t c = 0; c < nth; c++) {
+            const MtHitVec *iv = &sh->outbox[c][tid];
+            const MtDiagHit *hd = iv->data;
+            const uint32_t hlen = iv->len;
+            const uint64_t c_hi = (uint64_t)c << 36;
+            uint32_t idx = 0;
+            while (idx < hlen) {
+                uint32_t take = CLI_HSP_CAND_BATCH - nb;
+                if (take > hlen - idx) take = hlen - idx;
+                for (uint32_t k = 0; k < take; k++) {
+                    batch_hits[nb + k].key  = hd[idx + k].pos2 << 4;
+                    batch_hits[nb + k].pos1 = hd[idx + k].pos1;
+                    batch_ord [nb + k]      = c_hi | (uint64_t)hd[idx + k].ord_lo;
+                }
+                nb  += take;
+                idx += take;
+                if (nb == CLI_HSP_CAND_BATCH) {
+                    uint32_t cur_h = 0;
+                    while (cur_h < nb) {
+                        uint32_t nc = cli_run_xdrop_batch_leaf(
+                            ctx->diag_tab, ctx->cur_epoch, seed_len,
+                            sh->hp->xDrop, sh->hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe,
+                            ctx->msub64, ctx->msub8,
+                            sh->t_cls, sh->t_len, sh->q_cls, q_len,
+                            batch_hits, nb, &cur_h, local_cand);
+                        for (uint32_t m = 0; m < nc; m++) {
+                            CliHspCand hc = local_cand[m];
+                            uint32_t hp1, hp2, hln;
+                            score hsim;
+                            if (cli_eval_hsp_candidate(sh->t_v, q_v, hc.pos1, hc.pos2,
+                                                       (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                                       hc.stop_l_pos, hc.stop_r_pos,
+                                                       sh->hp, &hp1, &hp2, &hln, &hsim)) {
+                                mt_hspvec_push(my_hsps, batch_ord[hc.hit_idx], hp1, hp2, hln, hsim);
+                            }
+                        }
+                    }
+                    nb = 0;
+                }
+            }
+        }
+        if (nb > 0u) {
+            uint32_t cur_h = 0;
+            while (cur_h < nb) {
+                uint32_t nc = cli_run_xdrop_batch_leaf(
+                    ctx->diag_tab, ctx->cur_epoch, seed_len,
+                    sh->hp->xDrop, sh->hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe,
+                    ctx->msub64, ctx->msub8,
+                    sh->t_cls, sh->t_len, sh->q_cls, q_len,
+                    batch_hits, nb, &cur_h, local_cand);
+                for (uint32_t m = 0; m < nc; m++) {
+                    CliHspCand hc = local_cand[m];
+                    uint32_t hp1, hp2, hln;
+                    score hsim;
+                    if (cli_eval_hsp_candidate(sh->t_v, q_v, hc.pos1, hc.pos2,
+                                               (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                               hc.stop_l_pos, hc.stop_r_pos,
+                                               sh->hp, &hp1, &hp2, &hln, &hsim)) {
+                        mt_hspvec_push(my_hsps, batch_ord[hc.hit_idx], hp1, hp2, hln, hsim);
+                    }
+                }
+            }
+        }
+
+        pthread_barrier_wait(&sh->bar);
+
+        // 3. Phase 3: Deterministic commit of surviving HSPs in exact single-thread ord order
+        if (tid == 0) {
+            uint32_t tot_hsps = 0;
+            for (uint32_t w = 0; w < nth; w++) tot_hsps += sh->whsps[w].len;
+            if (tot_hsps > 0u) {
+                if (tot_hsps > sh->merge_cap) {
+                    uint32_t nc = sh->merge_cap ? sh->merge_cap * 2u : 1024u;
+                    while (nc < tot_hsps) nc *= 2u;
+                    sh->merge_buf = (MtHspOut *)realloc(sh->merge_buf, (size_t)nc * sizeof(MtHspOut));
+                    if (!sh->merge_buf) { perror("realloc merge_buf"); exit(1); }
+                    sh->merge_cap = nc;
+                }
+                uint32_t off = 0;
+                for (uint32_t w = 0; w < nth; w++) {
+                    uint32_t wl = sh->whsps[w].len;
+                    if (wl > 0u) {
+                        memcpy(sh->merge_buf + off, sh->whsps[w].data, (size_t)wl * sizeof(MtHspOut));
+                        off += wl;
+                    }
+                }
+                if (tot_hsps > 1u) {
+                    qsort(sh->merge_buf, tot_hsps, sizeof(MtHspOut), cmp_mt_hsp_ord);
+                }
+                hitprocinfo *hp = sh->hp;
+                if (hp->anchors != NULL && *(hp->anchors) != NULL) {
+                    (*(hp->anchors))->haveScores = true;
+                }
+                for (uint32_t k = 0; k < tot_hsps; k++) {
+                    (*hp->reporter)(hp->reporterInfo,
+                                    sh->merge_buf[k].hsp_pos1,
+                                    sh->merge_buf[k].hsp_pos2,
+                                    sh->merge_buf[k].hsp_len,
+                                    sh->merge_buf[k].sim);
+                }
+            }
+        }
+
+        pthread_barrier_wait(&sh->bar);
+        st_beg = st_end;
+    }
+
+    free(batch_hits);
+    free(batch_ord);
+    free(local_cand);
+    return NULL;
+}
+
+static void cli_search_csr_mt(
+    FastCliEngine *ctx,
+    const u8 *t_v, const u8 *t_cls, uint32_t t_len,
+    const u8 *q_v, const u8 *q_cls, uint32_t q_len,
+    hitprocinfo *hp,
+    int nth
+) {
+    cli_reset_diag_hash(ctx);
+
+    if (nth > 32) nth = 32; // Cap 2D outbox fan-out to 32x32 for optimal cache locality
+    if ((uint32_t)nth > (q_len - ctx->seed_len + 1u) / 16384u)
+        nth = (int)((q_len - ctx->seed_len + 1u) / 16384u);
+    if (nth <= 1) {
+        cli_search_csr_st(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp);
+        return;
+    }
+
+    MtCsrShared *sh = (MtCsrShared *)calloc(1, sizeof(MtCsrShared));
+    if (!sh) { perror("calloc MtCsrShared"); exit(1); }
+    sh->ctx   = ctx;
+    sh->t_v   = t_v;
+    sh->t_cls = t_cls;
+    sh->t_len = t_len;
+    sh->q_v   = q_v;
+    sh->q_cls = q_cls;
+    sh->q_len = q_len;
+    sh->hp    = hp;
+    sh->nth   = nth;
+    pthread_barrier_init(&sh->bar, NULL, (unsigned)nth);
+
+    MtCsrWorkerArg wargs[CLI_MAX_THREADS];
+    pthread_t ths[CLI_MAX_THREADS];
+    for (int t = 1; t < nth; t++) {
+        wargs[t].tid = t;
+        wargs[t].sh  = sh;
+        pthread_create(&ths[t], NULL, cli_csr_mt_worker, &wargs[t]);
+    }
+    wargs[0].tid = 0;
+    wargs[0].sh  = sh;
+    cli_csr_mt_worker(&wargs[0]);
+    for (int t = 1; t < nth; t++) {
+        pthread_join(ths[t], NULL);
+    }
+
+    pthread_barrier_destroy(&sh->bar);
+    for (int c = 0; c < nth; c++) {
+        for (int w = 0; w < nth; w++) free(sh->outbox[c][w].data);
+        free(sh->whsps[c].data);
+    }
+    free(sh->merge_buf);
+    free(sh);
+}
+
+// ============================================================================
+// 5. Tiled RY-Bucket Stage-2 Join (for >24-bit heavy seeds like 14of22)
+// ============================================================================
+
+static __attribute__((noinline)) uint32_t cli_s2_join_tiled(FastCliEngine *ctx, uint32_t tile_q_beg) {
     const uint32_t   ry_buckets  = ctx->ry_buckets;
     const uint32_t   ag_bits     = ctx->ag_bits;
     const uint32_t   ag_mask     = (1u << ag_bits) - 1u;
     const uint32_t   with_trans  = ctx->with_trans;
-    const uint32_t * restrict ry_off    = ctx->ry_off;
-    const uint32_t * restrict q_ry_off  = ctx->q_ry_off;
-    const uint16_t * restrict ag_arr    = ctx->ag_arr;
-    const uint32_t * restrict pos_arr   = ctx->pos_arr;
-    const uint32_t * restrict q_pk32    = ctx->q_pk32;
-    const uint16_t * restrict q_ag_arr  = ctx->q_ag_arr;
-    const uint32_t * restrict q_pos_arr = ctx->q_pos_arr;
-    const uint8_t  * restrict lz_rank   = ctx->lz_rank;
-    const uint16_t * restrict r2bit     = ctx->rank_to_ag_bit;
-    uint32_t * restrict ag_head32       = ctx->ag_head32;
-    uint32_t * restrict ag_next32       = ctx->ag_next32;
+    const uint32_t * restrict ry_off   = ctx->ry_off;
+    const uint32_t * restrict q_ry_off = ctx->q_ry_off;
+    const uint16_t * restrict ag_arr   = ctx->ag_arr;
+    const uint32_t * restrict pos_arr  = ctx->pos_arr;
+    const uint32_t * restrict q_pk32   = ctx->q_pk32;
+    const uint8_t  * restrict lz_rank  = ctx->lz_rank;
+    const uint16_t * restrict r2bit    = ctx->rank_to_ag_bit;
+    uint32_t * restrict ag_head32      = ctx->ag_head32;
+    uint32_t * restrict ag_next32      = ctx->ag_next32;
 
+#if defined(__AVX512BW__)
     const __m512i v_one16 = _mm512_set1_epi16(1);
+#else
+    const __m256i v_one16_256 = _mm256_set1_epi16(1);
+    const __m256i v_zero_256  = _mm256_setzero_si256();
+#endif
 
     uint32_t      n_hits   = 0;
     CliPackedHit *hits     = ctx->hits_a;
@@ -1370,18 +2803,7 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
         uint32_t qn = qend - qbeg;
         if (tn == 0u || qn == 0u) continue;
 
-#define CLI_LOAD_Q(qi_idx, qag_var, pos2sh_var) \
-    do { \
-        if (use_pk32) { \
-            uint32_t _qpk = q_pk32[(qi_idx)]; \
-            (qag_var)    = (uint16_t)(_qpk & ag_mask); \
-            (pos2sh_var) = (_qpk >> ag_bits) << 4; \
-        } else { \
-            (qag_var)    = q_ag_arr[(qi_idx)]; \
-            (pos2sh_var) = q_pos_arr[(qi_idx)] << 4; \
-        } \
-    } while (0)
-
+#if defined(__AVX512BW__)
 #define CLI_MATCH32(vt_reg, vq_reg, m_out) \
     do { \
         if (with_trans == 1u) { \
@@ -1400,7 +2822,7 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
             uint32_t _lane = (uint32_t)__builtin_ctzll(_mm); \
             _mm &= _mm - 1ULL; \
             uint32_t _idx = _base + _lane; \
-            uint32_t _rk  = (with_trans == 1u) ? (uint32_t)lz_rank[_lzcnt_u32((uint32_t)(ag_arr[_idx] ^ (qag_val)))] : 0u; \
+            uint32_t _rk  = (with_trans == 1u) ? (uint32_t)lz_rank[cli_lzcnt32_safe((uint32_t)(ag_arr[_idx] ^ (qag_val)))] : 0u; \
             hits[n_hits].key  = (pos2sh_val) | _rk; \
             hits[n_hits].pos1 = pos_arr[_idx]; \
             n_hits++; \
@@ -1410,31 +2832,10 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
         if (tn <= 32u) {
             __m512i vt0 = _mm512_loadu_si512((const void *)(ag_arr + tbeg));
             uint32_t vm0 = (tn == 32u) ? 0xFFFFFFFFu : ((1u << tn) - 1u);
-            uint32_t qi = qbeg;
-            for (; qi + 1u < qend; qi += 2u) {
-                uint16_t qagA, qagB;
-                uint32_t pos2A, pos2B;
-                CLI_LOAD_Q(qi,      qagA, pos2A);
-                CLI_LOAD_Q(qi + 1u, qagB, pos2B);
-                __m512i vqA = _mm512_set1_epi16((short)qagA);
-                __m512i vqB = _mm512_set1_epi16((short)qagB);
-                __mmask32 mA0, mB0;
-                CLI_MATCH32(vt0, vqA, mA0);
-                CLI_MATCH32(vt0, vqB, mB0);
-                uint32_t mmA = ((uint32_t)mA0) & vm0;
-                uint32_t mmB = ((uint32_t)mB0) & vm0;
-                if (__builtin_expect((mmA | mmB) != 0u, 0)) {
-                    if (__builtin_expect(n_hits + 64u > hits_cap, 0)) {
-                        cli_ensure_hits(ctx, n_hits + 4096u);
-                        hits = ctx->hits_a; hits_cap = ctx->hits_cap;
-                    }
-                    CLI_EMIT_MASK64((uint64_t)mmA, tbeg, qagA, pos2A);
-                    CLI_EMIT_MASK64((uint64_t)mmB, tbeg, qagB, pos2B);
-                }
-            }
-            for (; qi < qend; qi++) {
-                uint16_t qag; uint32_t pos2_sh;
-                CLI_LOAD_Q(qi, qag, pos2_sh);
+            for (uint32_t qi = qbeg; qi < qend; qi++) {
+                uint32_t qpk = q_pk32[qi];
+                uint16_t qag = (uint16_t)(qpk & ag_mask);
+                uint32_t pos2_sh = ((qpk >> ag_bits) + tile_q_beg) << 4;
                 __m512i vq = _mm512_set1_epi16((short)qag);
                 __mmask32 m0;
                 CLI_MATCH32(vt0, vq, m0);
@@ -1447,61 +2848,22 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
                     CLI_EMIT_MASK64((uint64_t)mm, tbeg, qag, pos2_sh);
                 }
             }
-        } else if (tn <= 64u) {
-            __m512i vt0 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +  0u));
-            __m512i vt1 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 32u));
-            uint64_t vm0 = (tn == 64u) ? ~0ULL : ((1ULL << tn) - 1ULL);
-            uint32_t qi = qbeg;
-            for (; qi + 1u < qend; qi += 2u) {
-                uint16_t qagA, qagB;
-                uint32_t pos2A, pos2B;
-                CLI_LOAD_Q(qi,      qagA, pos2A);
-                CLI_LOAD_Q(qi + 1u, qagB, pos2B);
-                __m512i vqA = _mm512_set1_epi16((short)qagA);
-                __m512i vqB = _mm512_set1_epi16((short)qagB);
-                __mmask32 mA0, mA1, mB0, mB1;
-                CLI_MATCH32(vt0, vqA, mA0); CLI_MATCH32(vt1, vqA, mA1);
-                CLI_MATCH32(vt0, vqB, mB0); CLI_MATCH32(vt1, vqB, mB1);
-                uint64_t mmA = ((uint64_t)(uint32_t)mA0 | ((uint64_t)(uint32_t)mA1 << 32)) & vm0;
-                uint64_t mmB = ((uint64_t)(uint32_t)mB0 | ((uint64_t)(uint32_t)mB1 << 32)) & vm0;
-                if (__builtin_expect((mmA | mmB) != 0ULL, 0)) {
-                    if (__builtin_expect(n_hits + 128u > hits_cap, 0)) {
-                        cli_ensure_hits(ctx, n_hits + 4096u);
-                        hits = ctx->hits_a; hits_cap = ctx->hits_cap;
-                    }
-                    CLI_EMIT_MASK64(mmA, tbeg, qagA, pos2A);
-                    CLI_EMIT_MASK64(mmB, tbeg, qagB, pos2B);
-                }
-            }
-            for (; qi < qend; qi++) {
-                uint16_t qag; uint32_t pos2_sh;
-                CLI_LOAD_Q(qi, qag, pos2_sh);
-                __m512i vq = _mm512_set1_epi16((short)qag);
-                __mmask32 m0, m1;
-                CLI_MATCH32(vt0, vq, m0); CLI_MATCH32(vt1, vq, m1);
-                uint64_t mm = ((uint64_t)(uint32_t)m0 | ((uint64_t)(uint32_t)m1 << 32)) & vm0;
-                if (__builtin_expect(mm != 0ULL, 0)) {
-                    if (__builtin_expect(n_hits + 64u > hits_cap, 0)) {
-                        cli_ensure_hits(ctx, n_hits + 4096u);
-                        hits = ctx->hits_a; hits_cap = ctx->hits_cap;
-                    }
-                    CLI_EMIT_MASK64(mm, tbeg, qag, pos2_sh);
-                }
-            }
         } else if (tn <= 128u) {
             __m512i vt0 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +  0u));
-            __m512i vt1 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 32u));
-            __m512i vt2 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 64u));
-            __m512i vt3 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 96u));
-            uint64_t vm1 = (tn == 128u) ? ~0ULL : ((1ULL << (tn - 64u)) - 1ULL);
+            __m512i vt1 = (tn > 32u) ? _mm512_loadu_si512((const void *)(ag_arr + tbeg + 32u)) : _mm512_setzero_si512();
+            __m512i vt2 = (tn > 64u) ? _mm512_loadu_si512((const void *)(ag_arr + tbeg + 64u)) : _mm512_setzero_si512();
+            __m512i vt3 = (tn > 96u) ? _mm512_loadu_si512((const void *)(ag_arr + tbeg + 96u)) : _mm512_setzero_si512();
+            uint64_t vm0 = (tn >= 64u) ? ~0ULL : ((1ULL << tn) - 1ULL);
+            uint64_t vm1 = (tn <= 64u) ?  0ULL : ((tn == 128u) ? ~0ULL : ((1ULL << (tn - 64u)) - 1ULL));
             for (uint32_t qi = qbeg; qi < qend; qi++) {
-                uint16_t qag; uint32_t pos2_sh;
-                CLI_LOAD_Q(qi, qag, pos2_sh);
+                uint32_t qpk = q_pk32[qi];
+                uint16_t qag = (uint16_t)(qpk & ag_mask);
+                uint32_t pos2_sh = ((qpk >> ag_bits) + tile_q_beg) << 4;
                 __m512i vq = _mm512_set1_epi16((short)qag);
                 __mmask32 m0, m1, m2, m3;
                 CLI_MATCH32(vt0, vq, m0); CLI_MATCH32(vt1, vq, m1);
                 CLI_MATCH32(vt2, vq, m2); CLI_MATCH32(vt3, vq, m3);
-                uint64_t mm0 = (uint64_t)(uint32_t)m0 | ((uint64_t)(uint32_t)m1 << 32);
+                uint64_t mm0 = ((uint64_t)(uint32_t)m0 | ((uint64_t)(uint32_t)m1 << 32)) & vm0;
                 uint64_t mm1 = ((uint64_t)(uint32_t)m2 | ((uint64_t)(uint32_t)m3 << 32)) & vm1;
                 if (__builtin_expect((mm0 | mm1) != 0ULL, 0)) {
                     if (__builtin_expect(n_hits + 128u > hits_cap, 0)) {
@@ -1512,46 +2874,61 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
                     CLI_EMIT_MASK64(mm1, tbeg + 64u, qag, pos2_sh);
                 }
             }
-        } else if (tn <= 256u) {
-            __m512i vt0 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +   0u));
-            __m512i vt1 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +  32u));
-            __m512i vt2 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +  64u));
-            __m512i vt3 = _mm512_loadu_si512((const void *)(ag_arr + tbeg +  96u));
-            __m512i vt4 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 128u));
-            __m512i vt5 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 160u));
-            __m512i vt6 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 192u));
-            __m512i vt7 = _mm512_loadu_si512((const void *)(ag_arr + tbeg + 224u));
-            uint64_t vm2 = (tn >= 192u) ? ~0ULL : ((1ULL << (tn - 128u)) - 1ULL);
-            uint64_t vm3 = (tn <= 192u) ?  0ULL : ((tn == 256u) ? ~0ULL : ((1ULL << (tn - 192u)) - 1ULL));
-            for (uint32_t qi = qbeg; qi < qend; qi++) {
-                uint16_t qag; uint32_t pos2_sh;
-                CLI_LOAD_Q(qi, qag, pos2_sh);
-                __m512i vq = _mm512_set1_epi16((short)qag);
-                __mmask32 m0, m1, m2, m3, m4, m5, m6, m7;
-                CLI_MATCH32(vt0, vq, m0); CLI_MATCH32(vt1, vq, m1);
-                CLI_MATCH32(vt2, vq, m2); CLI_MATCH32(vt3, vq, m3);
-                CLI_MATCH32(vt4, vq, m4); CLI_MATCH32(vt5, vq, m5);
-                CLI_MATCH32(vt6, vq, m6); CLI_MATCH32(vt7, vq, m7);
-                uint64_t mm0 = (uint64_t)(uint32_t)m0 | ((uint64_t)(uint32_t)m1 << 32);
-                uint64_t mm1 = (uint64_t)(uint32_t)m2 | ((uint64_t)(uint32_t)m3 << 32);
-                uint64_t mm2 = ((uint64_t)(uint32_t)m4 | ((uint64_t)(uint32_t)m5 << 32)) & vm2;
-                uint64_t mm3 = ((uint64_t)(uint32_t)m6 | ((uint64_t)(uint32_t)m7 << 32)) & vm3;
-                if (__builtin_expect((mm0 | mm1 | mm2 | mm3) != 0ULL, 0)) {
-                    if (__builtin_expect(n_hits + 256u > hits_cap, 0)) {
-                        cli_ensure_hits(ctx, n_hits + 4096u);
-                        hits = ctx->hits_a; hits_cap = ctx->hits_cap;
-                    }
-                    CLI_EMIT_MASK64(mm0, tbeg,        qag, pos2_sh);
-                    CLI_EMIT_MASK64(mm1, tbeg +  64u, qag, pos2_sh);
-                    CLI_EMIT_MASK64(mm2, tbeg + 128u, qag, pos2_sh);
-                    CLI_EMIT_MASK64(mm3, tbeg + 192u, qag, pos2_sh);
-                }
-            }
-        } else {
-#undef CLI_LOAD_Q
+        } else
 #undef CLI_MATCH32
 #undef CLI_EMIT_MASK64
-            // Large bucket (tn > 256): L1d bitmap (<= 4 KiB) + linked list in exact transFlips order
+#else
+        if (tn <= 64u) {
+            for (uint32_t qi = qbeg; qi < qend; qi++) {
+                uint32_t qpk = q_pk32[qi];
+                uint16_t qag = (uint16_t)(qpk & ag_mask);
+                uint32_t pos2_sh = ((qpk >> ag_bits) + tile_q_beg) << 4;
+                __m256i v_qag = _mm256_set1_epi16((short)qag);
+                uint32_t j = tbeg;
+                for (; j + 16u <= tend; j += 16u) {
+                    __m256i vt = _mm256_loadu_si256((const __m256i *)(ag_arr + j));
+                    __m256i cmp;
+                    if (with_trans == 1u) {
+                        __m256i vx = _mm256_xor_si256(vt, v_qag);
+                        cmp = _mm256_cmpeq_epi16(_mm256_and_si256(vx, _mm256_sub_epi16(vx, v_one16_256)), v_zero_256);
+                    } else {
+                        cmp = _mm256_cmpeq_epi16(vt, v_qag);
+                    }
+                    uint32_t mb = (uint32_t)_mm256_movemask_epi8(cmp);
+                    if (mb) {
+                        if (__builtin_expect(n_hits + 16u > hits_cap, 0)) {
+                            cli_ensure_hits(ctx, n_hits + 4096u);
+                            hits = ctx->hits_a; hits_cap = ctx->hits_cap;
+                        }
+                        while (mb) {
+                            uint32_t lane = (uint32_t)__builtin_ctz(mb) >> 1;
+                            mb &= ~(3u << (lane << 1));
+                            uint32_t idx = j + lane;
+                            uint32_t rk  = (with_trans == 1u) ? (uint32_t)lz_rank[cli_lzcnt32_safe((uint32_t)(ag_arr[idx] ^ qag))] : 0u;
+                            hits[n_hits].key  = pos2_sh | rk;
+                            hits[n_hits].pos1 = pos_arr[idx];
+                            n_hits++;
+                        }
+                    }
+                }
+                for (; j < tend; j++) {
+                    uint32_t xv = (uint32_t)(ag_arr[j] ^ qag);
+                    int match = (with_trans == 1u) ? ((xv & (xv - 1u)) == 0u) : (xv == 0u);
+                    if (match) {
+                        if (__builtin_expect(n_hits + 4u > hits_cap, 0)) {
+                            cli_ensure_hits(ctx, n_hits + 4096u);
+                            hits = ctx->hits_a; hits_cap = ctx->hits_cap;
+                        }
+                        uint32_t rk = (with_trans == 1u) ? (uint32_t)lz_rank[cli_lzcnt32_safe(xv)] : 0u;
+                        hits[n_hits].key  = pos2_sh | rk;
+                        hits[n_hits].pos1 = pos_arr[j];
+                        n_hits++;
+                    }
+                }
+            }
+        } else
+#endif
+        {
             uint64_t bm[512] __attribute__((aligned(64)));
             uint32_t bm_words = (ctx->ag_space + 63u) >> 6;
             memset(bm, 0, (size_t)bm_words * sizeof(uint64_t));
@@ -1567,16 +2944,9 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
 
             if (with_trans == 1u) {
                 for (uint32_t qi = qbeg; qi < qend; qi++) {
-                    uint32_t qag, pos2_sh;
-                    if (use_pk32) {
-                        uint32_t qpk = q_pk32[qi];
-                        qag     = qpk & ag_mask;
-                        pos2_sh = (qpk >> ag_bits) << 4;
-                    } else {
-                        qag     = q_ag_arr[qi];
-                        pos2_sh = q_pos_arr[qi] << 4;
-                    }
-                    // Exact match (rank 0)
+                    uint32_t qpk     = q_pk32[qi];
+                    uint32_t qag     = qpk & ag_mask;
+                    uint32_t pos2_sh = ((qpk >> ag_bits) + tile_q_beg) << 4;
                     if ((bm[qag >> 6] >> (qag & 63u)) & 1ULL) {
                         if (__builtin_expect(n_hits + tn > hits_cap, 0)) {
                             cli_ensure_hits(ctx, n_hits + tn + 4096u);
@@ -1588,7 +2958,6 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
                             n_hits++;
                         }
                     }
-                    // 1-transition matches in exact transFlips order (rank 1..ag_bits)
                     for (uint32_t r = 0; r < ag_bits; r++) {
                         uint32_t t_ag = qag ^ (uint32_t)r2bit[r];
                         if ((bm[t_ag >> 6] >> (t_ag & 63u)) & 1ULL) {
@@ -1607,15 +2976,9 @@ static __attribute__((noinline)) uint32_t cli_s2_join_general(FastCliEngine *ctx
                 }
             } else {
                 for (uint32_t qi = qbeg; qi < qend; qi++) {
-                    uint32_t qag, pos2_sh;
-                    if (use_pk32) {
-                        uint32_t qpk = q_pk32[qi];
-                        qag     = qpk & ag_mask;
-                        pos2_sh = (qpk >> ag_bits) << 4;
-                    } else {
-                        qag     = q_ag_arr[qi];
-                        pos2_sh = q_pos_arr[qi] << 4;
-                    }
+                    uint32_t qpk     = q_pk32[qi];
+                    uint32_t qag     = qpk & ag_mask;
+                    uint32_t pos2_sh = ((qpk >> ag_bits) + tile_q_beg) << 4;
                     if ((bm[qag >> 6] >> (qag & 63u)) & 1ULL) {
                         if (__builtin_expect(n_hits + tn > hits_cap, 0)) {
                             cli_ensure_hits(ctx, n_hits + tn + 4096u);
@@ -1647,7 +3010,8 @@ static inline void cli_process_single_hit(
         CliPackedHit ph = { pos2 << 4, pos1 };
         uint32_t cur = 0;
         if (cli_run_xdrop_batch_leaf(ctx->diag_tab, ctx->cur_epoch, ctx->seed_len,
-                                     hp->xDrop, hp->hspThreshold.s, ctx->max_sub, ctx->msub64,
+                                     hp->xDrop, hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe,
+                                     ctx->msub64, ctx->msub8,
                                      t_cls, t_len, q_cls, q_len, &ph, 1u, &cur, ctx->cand_buf) != 0u) {
             CliHspCand c = ctx->cand_buf[0];
             cli_finalize_hsp_candidate(t_v, q_v, c.pos1, c.pos2,
@@ -1663,7 +3027,7 @@ static void cli_probe_direct_seed(
     FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
     const u8 *q_v, const u8 *q_cls, uint32_t q_len,
-    uint64_t w, uint32_t pos2, const __m512i v_one16,
+    uint64_t w, uint32_t pos2,
     hitprocinfo *hp
 ) {
     uint32_t ry  = (uint32_t)_pext_u64(w, ctx->mask_ry);
@@ -1672,14 +3036,15 @@ static void cli_probe_direct_seed(
     if (beg == end) return;
 
     uint16_t qag  = (uint16_t)_pext_u64(w, ctx->mask_ag);
-    __m512i v_qag = _mm512_set1_epi16((short)qag);
-
     const uint16_t *ag_arr  = ctx->ag_arr;
     const uint32_t *pos_arr = ctx->pos_arr;
     uint32_t n_hits = 0;
     CliRawHit *hits = ctx->hit_buf;
     uint32_t j = beg;
 
+#if defined(__AVX512BW__)
+    const __m512i v_one16 = _mm512_set1_epi16(1);
+    __m512i v_qag = _mm512_set1_epi16((short)qag);
     if (ctx->with_trans == 1u) {
         for (; j + 32u <= end; j += 32u) {
             __m512i v_t   = _mm512_loadu_si512((const void *)(ag_arr + j));
@@ -1696,7 +3061,7 @@ static void cli_probe_direct_seed(
                         ctx->hit_buf = (CliRawHit *)realloc(ctx->hit_buf, (size_t)ctx->hit_cap * sizeof(CliRawHit));
                         hits = ctx->hit_buf;
                     }
-                    hits[n_hits].xor_val = (uint16_t)ctx->lz_rank[_lzcnt_u32((uint32_t)(ag_arr[idx] ^ qag))];
+                    hits[n_hits].xor_val = (uint16_t)ctx->lz_rank[cli_lzcnt32_safe((uint32_t)(ag_arr[idx] ^ qag))];
                     hits[n_hits].pos1    = pos_arr[idx];
                     n_hits++;
                 } while (mm);
@@ -1719,7 +3084,7 @@ static void cli_probe_direct_seed(
                         ctx->hit_buf = (CliRawHit *)realloc(ctx->hit_buf, (size_t)ctx->hit_cap * sizeof(CliRawHit));
                         hits = ctx->hit_buf;
                     }
-                    hits[n_hits].xor_val = (uint16_t)ctx->lz_rank[_lzcnt_u32((uint32_t)(ag_arr[idx] ^ qag))];
+                    hits[n_hits].xor_val = (uint16_t)ctx->lz_rank[cli_lzcnt32_safe((uint32_t)(ag_arr[idx] ^ qag))];
                     hits[n_hits].pos1    = pos_arr[idx];
                     n_hits++;
                 } while (mm);
@@ -1769,6 +3134,22 @@ static void cli_probe_direct_seed(
             }
         }
     }
+#else
+    for (; j < end; j++) {
+        uint32_t xv = (uint32_t)(ag_arr[j] ^ qag);
+        int match = (ctx->with_trans == 1u) ? ((xv & (xv - 1u)) == 0u) : (xv == 0u);
+        if (match) {
+            if (__builtin_expect(n_hits >= ctx->hit_cap, 0)) {
+                ctx->hit_cap *= 2u;
+                ctx->hit_buf = (CliRawHit *)realloc(ctx->hit_buf, (size_t)ctx->hit_cap * sizeof(CliRawHit));
+                hits = ctx->hit_buf;
+            }
+            hits[n_hits].xor_val = (ctx->with_trans == 1u) ? (uint16_t)ctx->lz_rank[cli_lzcnt32_safe(xv)] : 0u;
+            hits[n_hits].pos1    = pos_arr[j];
+            n_hits++;
+        }
+    }
+#endif
 
     if (n_hits == 0u) return;
     if (n_hits == 1u || ctx->with_trans == 0u) {
@@ -1801,14 +3182,14 @@ static void cli_search_direct(
     if (q_len < seed_len) return;
     cli_reset_diag_hash(ctx);
 
-    const __m512i v_u2b0  = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
-    const __m512i v_u2b1  = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
-    const __m512i v_one16 = _mm512_set1_epi16(1);
-    uint8_t bbuf[64] __attribute__((aligned(64)));
-
     uint64_t w = 0;
     uint32_t run = 0;
     uint32_t i = 0;
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    const __m512i v_u2b0  = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+    const __m512i v_u2b1  = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+    uint8_t bbuf[64] __attribute__((aligned(64)));
 
     for (; i + 64u <= q_len; i += 64u) {
         __m512i v_in  = _mm512_loadu_si512((const void *)(q_v + i));
@@ -1827,7 +3208,7 @@ static void cli_search_direct(
             }
             for (; k < 64u; k++) {
                 w = (w << 2) | (uint64_t)bbuf[k];
-                cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, v_one16, hp);
+                cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, hp);
             }
             run += 64u;
         } else {
@@ -1839,12 +3220,14 @@ static void cli_search_direct(
                     w = (w << 2) | (uint64_t)bbuf[k];
                     run++;
                     if (run >= seed_len) {
-                        cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, v_one16, hp);
+                        cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, hp);
                     }
                 }
             }
         }
     }
+#endif
+
     const s8 *u2b = upper_nuc_to_bits;
     for (; i < q_len; i++) {
         int8_t b = u2b[q_v[i]];
@@ -1852,7 +3235,7 @@ static void cli_search_direct(
         w = (w << 2) | (uint64_t)(uint8_t)b;
         run++;
         if (run >= seed_len) {
-            cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + 1u, v_one16, hp);
+            cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + 1u, hp);
         }
     }
 }
@@ -1866,6 +3249,13 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
     uint32_t q_len = query->len;
     if (t_len < ctx->seed_len || q_len < ctx->seed_len) return;
 
+    // If query is partitioned ([multiple]) and target was not, NUL separator in query needs NUL class
+    if (query->partition.p != NULL && ctx->mcls_q[0] >= 8u && ctx->xdrop16_safe) {
+        build_dynamic_xdrop_lut(ctx, p->maskedScoring, p->xDrop, 1);
+        cli_ensure_u8(&ctx->t_cls, &ctx->t_cls_cap, t_len + 128u);
+        ctx->t_cls_ok = cli_encode_mcls(ctx->t_cls, target->v, t_len, ctx->mcls_t);
+    }
+
     hitprocinfo *hp = (hitprocinfo *)hitProcInfo;
     int q_cls_ok = 0;
     if (ctx->t_cls_ok) {
@@ -1874,86 +3264,102 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
     }
     const u8 *t_cls = (ctx->t_cls_ok && q_cls_ok) ? ctx->t_cls : NULL;
 
+    // 1. Succinct CSR zero-sort streaming mode (all <=24-bit seeds on >= 128 kbp targets)
+    if (ctx->use_csr) {
+        if (g_cli_threads > 1 && q_len >= 65536u && t_cls != NULL && q_len < (1u << 28)) {
+            cli_search_csr_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp, g_cli_threads);
+        } else {
+            cli_search_csr_st(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp);
+        }
+        return;
+    }
+
+    // 2. Bounded-memory 64 kbp query-tiled RY-bucket join (for >24-bit heavy seeds like 14of22 or medium targets)
     if (ctx->n_t_seeds >= 4096u && q_len >= 2048u && q_len < (1u << 28)) {
         cli_reset_diag_hash(ctx);
 
-        if (q_len > ctx->q_seed_cap) {
-            uint32_t nc = cli_next_pow2(q_len);
-            free(ctx->q_tmp_pack); free(ctx->q_pk32); free(ctx->q_ag_arr); free(ctx->q_pos_arr);
-            ctx->q_tmp_pack = (uint64_t *)cli_alloc64((size_t)nc * sizeof(uint64_t));
-            ctx->q_pk32     = (uint32_t *)cli_alloc64((size_t)(nc + 64u) * sizeof(uint32_t));
-            ctx->q_ag_arr   = (uint16_t *)cli_alloc64((size_t)(nc + 64u) * sizeof(uint16_t));
-            ctx->q_pos_arr  = (uint32_t *)cli_alloc64((size_t)(nc + 64u) * sizeof(uint32_t));
-            ctx->q_seed_cap = nc;
+        if (ctx->q_seed_cap < CLI_Q_TILE + 64u) {
+            free(ctx->q_tmp_pack); free(ctx->q_pk32);
+            ctx->q_seed_cap = CLI_Q_TILE + 64u;
+            ctx->q_tmp_pack = (uint64_t *)cli_alloc64((size_t)ctx->q_seed_cap * sizeof(uint64_t));
+            ctx->q_pk32     = (uint32_t *)cli_alloc64((size_t)ctx->q_seed_cap * sizeof(uint32_t));
+        }
+        if (ctx->hits_cap == 0u) {
+            cli_ensure_hits(ctx, 131072u);
         }
 
-        uint32_t n_q = cli_extract_seeds_packed(ctx, query->v, q_len, 1u, ctx->q_tmp_pack, ctx->q_ry_cur);
-        if (n_q == 0u) return;
+        for (uint32_t tile_beg = 0; tile_beg < q_len; tile_beg += CLI_Q_TILE) {
+            uint32_t tile_end = (tile_beg + CLI_Q_TILE < q_len) ? (tile_beg + CLI_Q_TILE) : q_len;
+            if (tile_end < ctx->seed_len) continue;
 
-        int use_pk32 = (ctx->ag_bits <= 15u && q_len < (1u << (32u - ctx->ag_bits)));
-        if (use_pk32) {
+            uint32_t n_q = cli_extract_seeds_range(ctx, query->v, tile_beg, tile_end, tile_beg, 1u,
+                                                   ctx->q_tmp_pack, ctx->q_ry_cur);
+            if (n_q == 0u) continue;
+
             cli_scatter_pk32(ctx->q_tmp_pack, n_q, ctx->ry_buckets, ctx->ag_bits,
                              ctx->q_ry_off, ctx->q_ry_cur, ctx->q_pk32);
-        } else {
-            cli_scatter_split(ctx->q_tmp_pack, n_q, ctx->ry_buckets,
-                              ctx->q_ry_off, ctx->q_ry_cur, ctx->q_ag_arr, ctx->q_pos_arr, 0);
-        }
 
-        uint32_t n_hits = cli_s2_join_general(ctx, use_pk32);
-        if (n_hits == 0u) return;
+            uint32_t n_hits = cli_s2_join_tiled(ctx, tile_beg);
+            if (n_hits == 0u) continue;
 
-        CliPackedHit *sorted = cli_radix_sort_hits(ctx->hits_a, ctx->hits_b, n_hits, (q_len << 4) | 15u);
+            CliPackedHit *sorted = cli_radix_sort_hits(ctx->hits_a, ctx->hits_b, n_hits, (tile_end << 4) | 15u);
 
-        if (t_cls != NULL) {
-            uint32_t cur_h = 0;
-            while (cur_h < n_hits) {
-                uint32_t nc = cli_run_xdrop_batch_leaf(
-                    ctx->diag_tab, ctx->cur_epoch, ctx->seed_len,
-                    hp->xDrop, hp->hspThreshold.s, ctx->max_sub, ctx->msub64,
-                    t_cls, t_len, ctx->q_cls, q_len,
-                    sorted, n_hits, &cur_h, ctx->cand_buf);
-                for (uint32_t c = 0; c < nc; c++) {
-                    CliHspCand hc = ctx->cand_buf[c];
-                    cli_finalize_hsp_candidate(target->v, query->v,
-                                               hc.pos1, hc.pos2,
-                                               (int32_t)hc.pos1 - (int32_t)hc.pos2,
-                                               hc.stop_l_pos, hc.stop_r_pos, hp);
+            if (t_cls != NULL) {
+                uint32_t cur_h = 0;
+                while (cur_h < n_hits) {
+                    uint32_t nc = cli_run_xdrop_batch_leaf(
+                        ctx->diag_tab, ctx->cur_epoch, ctx->seed_len,
+                        hp->xDrop, hp->hspThreshold.s, ctx->max_sub, ctx->xdrop8_safe,
+                        ctx->msub64, ctx->msub8,
+                        t_cls, t_len, ctx->q_cls, q_len,
+                        sorted, n_hits, &cur_h, ctx->cand_buf);
+                    for (uint32_t c = 0; c < nc; c++) {
+                        CliHspCand hc = ctx->cand_buf[c];
+                        cli_finalize_hsp_candidate(target->v, query->v,
+                                                   hc.pos1, hc.pos2,
+                                                   (int32_t)hc.pos1 - (int32_t)hc.pos2,
+                                                   hc.stop_l_pos, hc.stop_r_pos, hp);
+                    }
+                }
+            } else {
+                for (uint32_t h = 0; h < n_hits; h++) {
+                    cli_process_seed_hit_scalar(ctx, target->v, t_len, query->v, q_len,
+                                                sorted[h].pos1, sorted[h].key >> 4, hp);
                 }
             }
-        } else {
-            for (uint32_t h = 0; h < n_hits; h++) {
-                cli_process_seed_hit_scalar(ctx, target->v, t_len, query->v, q_len,
-                                            sorted[h].pos1, sorted[h].key >> 4, hp);
-            }
         }
-    } else {
-        cli_search_direct(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp);
+        return;
     }
+
+    // 3. Direct search for small windows (< 4096 target seeds or < 2048 bp query)
+    cli_search_direct(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp);
 }
 
 void fast_lastz_cli_cleanup(void) {
     FastCliEngine *ctx = &g_cli;
-    free(ctx->t_cls);      ctx->t_cls = NULL;      ctx->t_cls_cap = 0;
-    free(ctx->q_cls);      ctx->q_cls = NULL;      ctx->q_cls_cap = 0;
-    free(ctx->tmp_pack);   ctx->tmp_pack = NULL;   ctx->seed_cap = 0;
-    free(ctx->ry_off);     ctx->ry_off = NULL;
-    free(ctx->ry_cur);     ctx->ry_cur = NULL;
-    free(ctx->ag_arr);     ctx->ag_arr = NULL;
-    free(ctx->pos_arr);    ctx->pos_arr = NULL;
-    free(ctx->ag_next32);  ctx->ag_next32 = NULL;  ctx->arr_cap = 0;
-    free(ctx->q_ry_off);   ctx->q_ry_off = NULL;
-    free(ctx->q_ry_cur);   ctx->q_ry_cur = NULL;
-    free(ctx->q_tmp_pack); ctx->q_tmp_pack = NULL;
-    free(ctx->q_pk32);     ctx->q_pk32 = NULL;
-    free(ctx->q_ag_arr);   ctx->q_ag_arr = NULL;
-    free(ctx->q_pos_arr);  ctx->q_pos_arr = NULL;  ctx->q_seed_cap = 0;
-    free(ctx->ag_head32);  ctx->ag_head32 = NULL;
-    free(ctx->hit_buf);    ctx->hit_buf = NULL;    ctx->hit_cap = 0;
-    free(ctx->hits_a);     ctx->hits_a = NULL;
-    free(ctx->hits_b);     ctx->hits_b = NULL;     ctx->hits_cap = 0;
-    free(ctx->diag_tab);   ctx->diag_tab = NULL;
+    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; }
+    free(ctx->t_cls);       ctx->t_cls = NULL;       ctx->t_cls_cap = 0;
+    free(ctx->q_cls);       ctx->q_cls = NULL;       ctx->q_cls_cap = 0;
+    free(ctx->csr_bm);      ctx->csr_bm = NULL;      ctx->csr_bm_cap = 0;
+    free(ctx->csr_rank);    ctx->csr_rank = NULL;    ctx->csr_rank_cap = 0;
+    free(ctx->csr_off);     ctx->csr_off = NULL;     ctx->csr_off_cap = 0;
+    free(ctx->tmp_pack);    ctx->tmp_pack = NULL;    ctx->seed_cap = 0;
+    free(ctx->ry_off);      ctx->ry_off = NULL;
+    free(ctx->ry_cur);      ctx->ry_cur = NULL;
+    free(ctx->ag_arr);      ctx->ag_arr = NULL;      ctx->ag_cap = 0;
+    free(ctx->pos_arr);     ctx->pos_arr = NULL;     ctx->pos_cap = 0;
+    free(ctx->ag_next32);   ctx->ag_next32 = NULL;   ctx->next_cap = 0;
+    free(ctx->q_ry_off);    ctx->q_ry_off = NULL;
+    free(ctx->q_ry_cur);    ctx->q_ry_cur = NULL;
+    free(ctx->q_tmp_pack);  ctx->q_tmp_pack = NULL;
+    free(ctx->q_pk32);      ctx->q_pk32 = NULL;      ctx->q_seed_cap = 0;
+    free(ctx->ag_head32);   ctx->ag_head32 = NULL;
+    free(ctx->hit_buf);     ctx->hit_buf = NULL;     ctx->hit_cap = 0;
+    free(ctx->hits_a);      ctx->hits_a = NULL;
+    free(ctx->hits_b);      ctx->hits_b = NULL;      ctx->hits_cap = 0;
+    free(ctx->stream_hits); ctx->stream_hits = NULL; ctx->stream_cap = 0;
+    free(ctx->diag_tab);    ctx->diag_tab = NULL;
     ctx->active = 0;
 }
 
-#endif // __AVX512BW__ && __AVX512VBMI__ && __BMI2__
-
+#endif // AVX-512 or AVX2+BMI2
