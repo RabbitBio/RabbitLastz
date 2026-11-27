@@ -10,13 +10,15 @@ High-performance AVX-512BW/VBMI + BMI2 + NUMA-aware in-process LASTZ gap-filling
     - Upstream `alnfill -t 72` (`/dev/shm`): **`1,208.42 s`** (`sys = 41,840 s`)
     - `alnfill_fast -t 72`: **`46.55 s`** (`align = 40.98 s`, `sys = 4.42 s`, **25.96×**, Peak RSS `8.93 GB`)
     - `alnfill_fast -t 144`: **`40.55 s`** (`align = 34.94 s`, **29.80×**, 99.86% load balance, Peak RSS `13.35 GB`)
-  - **`galGal6` × `Ficedula albicollis`** (`GCA_000247815.2`, 265,977 intervals, 14,966 T area, 654,767 aligns):
-    - `alnfill_fast -t 72`: **`39.11 s`** (`align = 33.84 s`, `sys = 4.57 s`, Peak RSS `8.33 GB`; **17.69×** align speedup vs upstream `-t 72` on uniform 10k)
-    - `alnfill_fast -t 144`: **`34.53 s`** (`align = 29.21 s`, 99.76% load balance, Peak RSS `12.36 GB`)
-  - **`galGal6` × `Passer domesticus`** (`GCA_036417665.1`, 251,257 intervals, 11,586 T area, 526,160 aligns):
-    - `alnfill_fast -t 72`: **`34.12 s`** (`align = 28.10 s`, `sys = 3.76 s`, Peak RSS `8.46 GB`; **10.93×** align speedup vs upstream `-t 72` on uniform 10k)
-    - `alnfill_fast -t 144`: **`30.10 s`** (`align = 24.07 s`, 99.08% load balance, Peak RSS `12.40 GB`)
-- **100% Bit-for-Bit Exactness**: verified identical sorted PAF SHA-256 against unmodified upstream `alnfill` + `lastz 1.04.61` across all 651,930 `melGal5` intervals (`d7be776b...`) plus stratified `5,000`-interval (including top-20 largest ~1 Mb × 1 Mb windows), uniform `10,000`-interval, and 1-core `300`-interval subsets on both `Ficedula albicollis` and `Passer domesticus`.
+  - **`galGal6` × `Ficedula albicollis`** (`GCA_000247815.2`, 265,977 intervals, 14,966 T area, 654,767 aligns, 543.7 MB PAF):
+    - Upstream `alnfill -t 72` (`/dev/shm`): **`496.96 s`** (`user = 30,817 s`, `sys = 3,980 s`)
+    - `alnfill_fast -t 72`: **`39.11 s`** (`align = 33.84 s`, `sys = 4.57 s`, **12.71×** total / **14.35×** align, Peak RSS `8.33 GB`)
+    - `alnfill_fast -t 144`: **`34.53 s`** (`align = 29.21 s`, **14.39×** total / **16.63×** align, 99.76% load balance, Peak RSS `12.36 GB`)
+  - **`galGal6` × `Passer domesticus`** (`GCA_036417665.1`, 251,257 intervals, 11,586 T area, 526,160 aligns, 557.5 MB PAF):
+    - Upstream `alnfill -t 72` (`/dev/shm`): **`348.78 s`** (`user = 21,069 s`, `sys = 3,024 s`)
+    - `alnfill_fast -t 72`: **`34.12 s`** (`align = 28.10 s`, `sys = 3.76 s`, **10.22×** total / **11.98×** align, Peak RSS `8.46 GB`)
+    - `alnfill_fast -t 144`: **`30.10 s`** (`align = 24.07 s`, **11.59×** total / **13.99×** align, 99.08% load balance, Peak RSS `12.40 GB`)
+- **100% Bit-for-Bit Exactness**: verified identical full-genome sorted PAF SHA-256 against unmodified upstream `alnfill` + `lastz 1.04.61` across **all 1,169,164 intervals / 2,456,570 alignments / 2.00 GB PAF** on all three species pairs (`melGal5`: `d7be776b...`, `F. albicollis`: `08527e32...`, `P. domesticus`: `62933a62...`).
 
 ## Core Techniques
 
