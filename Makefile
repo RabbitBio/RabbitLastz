@@ -1,5 +1,6 @@
 # Portable high-performance Makefile for fast_lastz / alnfill_fast
 # Auto-selects Intel icx -> clang -> gcc with native AVX-512BW/VBMI + BMI2 + LTO
+# Zero external library dependencies beyond -lm -lpthread (vendors libdeflate v1.22)
 
 ifeq ($(origin CC),default)
   ifneq ($(wildcard /opt/intel/oneapi/compiler/2024.0/bin/icx),)
@@ -13,7 +14,7 @@ ifeq ($(origin CC),default)
   endif
 endif
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I -Ilz_glue -Ithird_party/libdeflate
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
 
 ifneq ($(findstring icx,$(CC)),)
@@ -29,7 +30,6 @@ endif
 
 CFLAGS  ?= $(OPT_CFLAGS) $(BASE_DEFS)
 LDFLAGS ?= $(OPT_LDFLAGS) -lm -lpthread
-ZLIB_LD ?= -lz
 
 GLUE_SRCS = \
 	lz_glue/gapped_extend.c \
@@ -46,7 +46,17 @@ GLUE_SRCS = \
 	lz_glue/coverage_dist.c \
 	lz_glue/continuity_dist.c
 
+LDEF_SRCS = \
+	third_party/libdeflate/lib/deflate_decompress.c \
+	third_party/libdeflate/lib/gzip_decompress.c \
+	third_party/libdeflate/lib/zlib_decompress.c \
+	third_party/libdeflate/lib/crc32.c \
+	third_party/libdeflate/lib/adler32.c \
+	third_party/libdeflate/lib/utils.c \
+	third_party/libdeflate/lib/x86/cpu_features.c
+
 CORE_OBJS = fast_engine.o $(GLUE_SRCS:.c=.o)
+LDEF_OBJS = $(LDEF_SRCS:.c=.o)
 
 all: bench_1core alnfill_fast fast_lastz
 
@@ -56,13 +66,14 @@ all: bench_1core alnfill_fast fast_lastz
 bench_1core: bench_1core.o $(CORE_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-alnfill_fast: alnfill_fast.o $(CORE_OBJS)
-	$(CC) $^ -o $@ $(LDFLAGS) $(ZLIB_LD)
+alnfill_fast: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
+	$(CC) $^ -o $@ $(LDFLAGS)
 
-fast_lastz: fast_lastz_cli.o $(CORE_OBJS)
-	$(CC) $^ -o $@ $(LDFLAGS) $(ZLIB_LD)
+fast_lastz: fast_lastz_cli.o $(CORE_OBJS) $(LDEF_OBJS)
+	$(CC) $^ -o $@ $(LDFLAGS)
 
 clean:
-	rm -f *.o lz_glue/*.o bench_1core alnfill_fast fast_lastz *.profraw *.profdata *.gcda *.gcno
+	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
+	      bench_1core alnfill_fast fast_lastz *.profraw *.profdata *.gcda *.gcno
 
 .PHONY: all clean

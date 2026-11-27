@@ -15,11 +15,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
-#include <zlib.h>
+#include <immintrin.h>
 
 #include "fast_engine.h"
+#include "fasta_io.h"
 
-#define ALNFILL_FAST_VERSION "1.0-avx512-numa"
+#define ALNFILL_FAST_VERSION "1.1-m5-avx512-numa"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -33,7 +34,7 @@ static double peak_rss_gb(void) {
     return (double)ru.ru_maxrss / (1024.0 * 1024.0);
 }
 
-// ---------- Contiguous FASTA Genome Arena + O(1) Name Hash Table ----------
+// ---------- Contiguous 2 MiB Huge-Page FASTA Genome Arena + O(1) Name Hash Table ----------
 typedef struct {
     char    *name;
     uint64_t off;
@@ -49,7 +50,7 @@ typedef struct {
     size_t    name_len;
     size_t    name_cap;
 
-    char     *seq_pool;    // single contiguous mmap/malloc buffer (clonable per NUMA node in 1 memcpy!)
+    char     *seq_pool;    // single contiguous 2 MiB hugepage mmap buffer
     size_t    seq_len;
     size_t    seq_cap;
     int       seq_is_mmap;
@@ -70,13 +71,24 @@ static inline uint64_t fnv1a_hash(const char *s, size_t n) {
 
 static void genome_grow_seq(GenomeArena *g, size_t need) {
     if (need <= g->seq_cap) return;
-    size_t nc = g->seq_cap ? g->seq_cap : (128ULL << 20);
-    while (nc < need) nc = nc + (nc >> 1); // 1.5x growth
-    nc = (nc + 4095ULL) & ~4095ULL;
-    char *np = (char *)realloc(g->seq_pool, nc);
-    if (!np) { perror("realloc seq_pool"); exit(1); }
-    g->seq_pool = np;
-    g->seq_cap  = nc;
+    if (!g->seq_pool) {
+        size_t sz = (need + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+        if (sz < (4ULL << 20)) sz = 4ULL << 20;
+        g->seq_pool    = (char *)anon_mmap_huge(sz);
+        g->seq_cap     = sz;
+        g->seq_is_mmap = 1;
+    } else if (g->seq_is_mmap) {
+        size_t new_cap = 0;
+        g->seq_pool = (char *)anon_mremap_huge((uint8_t *)g->seq_pool, g->seq_cap, need, &new_cap);
+        g->seq_cap  = new_cap;
+    } else {
+        size_t nc = g->seq_cap * 2ULL;
+        while (nc < need) nc *= 2ULL;
+        char *np = (char *)realloc(g->seq_pool, nc);
+        if (!np) { perror("realloc seq_pool"); exit(1); }
+        g->seq_pool = np;
+        g->seq_cap  = nc;
+    }
 }
 
 static void genome_grow_name(GenomeArena *g, size_t need) {
@@ -90,7 +102,6 @@ static void genome_grow_name(GenomeArena *g, size_t need) {
 }
 
 static void genome_build_ht(GenomeArena *g) {
-    // Fix up name pointers from offsets stored temporarily as (char*)(uintptr_t)off
     for (uint32_t i = 0; i < g->n_seqs; i++) {
         g->recs[i].name = g->name_pool + (uintptr_t)g->recs[i].name;
     }
@@ -132,116 +143,109 @@ static void genome_free(GenomeArena *g) {
     free(g);
 }
 
+// libdeflate + AVX-512VBMI2 VPCOMPRESSB FASTA Arena Loader
 static GenomeArena *load_fasta_arena(const char *path) {
-    gzFile gz = gzopen(path, "rb");
-    if (!gz) {
-        fprintf(stderr, "[E::alnfill_fast] failed to open FASTA: %s (%s)\n", path, strerror(errno));
-        exit(1);
-    }
-    gzbuffer(gz, 1 << 20); // 1 MiB zlib buffer
+    RawFileBuf raw = fast_read_raw_file(path);
 
     GenomeArena *g = (GenomeArena *)calloc(1, sizeof(GenomeArena));
     g->cap_seqs = 1024;
     g->recs = (SeqRec *)malloc((size_t)g->cap_seqs * sizeof(SeqRec));
     genome_grow_name(g, 4ULL << 20);
-    genome_grow_seq(g, 256ULL << 20);
+    // Pre-allocate exact 2 MiB hugepage seq_pool once -> zero realloc copies & Node 0 gets hugepages!
+    genome_grow_seq(g, raw.len + (2ULL << 20));
 
-    const size_t BUFSZ = 4ULL << 20;
-    uint8_t *buf = (uint8_t *)malloc(BUFSZ);
-    if (!buf) { perror("malloc readbuf"); exit(1); }
+    const uint8_t *p   = raw.data;
+    const uint8_t *end = raw.data + raw.len;
 
-    int state = 0; // 0 = before first '>', 1 = reading header name, 2 = skipping header rest, 3 = reading seq
-    uint64_t cur_seq_off = 0;
-    uint32_t cur_seq_len = 0;
+    uint64_t cur_seq_off  = 0;
+    uint32_t cur_seq_len  = 0;
     size_t   cur_name_off = 0;
 
-    for (;;) {
-        int nr = gzread(gz, buf, (unsigned int)BUFSZ);
-        if (nr < 0) {
-            fprintf(stderr, "[E::alnfill_fast] gzread error on %s\n", path);
-            exit(1);
+    // Advance to first '>'
+    const uint8_t *gt0 = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
+    if (!gt0) {
+        raw_file_free(&raw);
+        genome_build_ht(g);
+        return g;
+    }
+    p = gt0;
+
+#if defined(__AVX512VBMI2__) && defined(__AVX512BW__)
+    const __m512i v_sp = _mm512_set1_epi8(' ');
+    const __m512i v_gt = _mm512_set1_epi8('>');
+#endif
+
+    while (p < end) {
+        // Expect *p == '>'
+        p++; // skip '>'
+        cur_name_off = g->name_len;
+        const uint8_t *ns = p;
+        while (p < end && *p > ' ') p++;
+        size_t nlen = (size_t)(p - ns);
+        if (__builtin_expect(g->name_len + nlen + 2 > g->name_cap, 0))
+            genome_grow_name(g, g->name_len + nlen + 2);
+        memcpy(g->name_pool + g->name_len, ns, nlen);
+        g->name_len += nlen;
+        g->name_pool[g->name_len++] = '\0';
+
+        // Skip rest of header line up to '\n'
+        if (p < end && *p != '\n') {
+            const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(end - p));
+            p = nl ? (nl + 1) : end;
+        } else if (p < end) {
+            p++;
         }
-        if (nr == 0) break;
 
-        uint8_t *p = buf;
-        uint8_t *end = buf + nr;
+        if (g->n_seqs >= g->cap_seqs) {
+            g->cap_seqs *= 2u;
+            g->recs = (SeqRec *)realloc(g->recs, (size_t)g->cap_seqs * sizeof(SeqRec));
+        }
+        cur_seq_off = g->seq_len;
+        cur_seq_len = 0;
+        uint32_t sid = g->n_seqs++;
+        g->recs[sid].name = (char *)(uintptr_t)cur_name_off;
+        g->recs[sid].off  = cur_seq_off;
+        g->recs[sid].len  = 0;
 
-        while (p < end) {
-            if (state == 3) {
-                // Fast tight inner loop copying sequence bytes until '>' or newline
-                // Scan ahead to find next '>' or '\n' or '\r'
-                uint8_t *q = p;
-                while (q < end && *q > ' ' && *q != '>') q++;
-                size_t run = (size_t)(q - p);
-                if (run > 0) {
-                    if (__builtin_expect(g->seq_len + run + 64 > g->seq_cap, 0))
-                        genome_grow_seq(g, g->seq_len + run + 64);
-                    memcpy(g->seq_pool + g->seq_len, p, run);
-                    g->seq_len += run;
-                    cur_seq_len += (uint32_t)run;
-                    p = q;
-                    if (p == end) break;
-                }
-                if (*p == '>') {
-                    // Finish previous sequence
-                    if (__builtin_expect(g->seq_len + 64 > g->seq_cap, 0))
-                        genome_grow_seq(g, g->seq_len + 64);
-                    g->seq_pool[g->seq_len++] = '\0';
-                    g->recs[g->n_seqs - 1u].len = cur_seq_len;
-                    state = 1;
-                    cur_name_off = g->name_len;
-                    p++;
-                } else {
-                    // Skip whitespace ('\n', '\r', ' ', '\t')
-                    while (p < end && *p <= ' ') p++;
-                }
-            } else if (state == 0) {
-                while (p < end && *p != '>') p++;
-                if (p < end && *p == '>') {
-                    state = 1;
-                    cur_name_off = g->name_len;
-                    p++;
-                }
-            } else if (state == 1) {
-                // Skip leading spaces right after '>' if any? FASTA normally has none, but handle cleanly
-                while (p < end && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t') {
-                    if (__builtin_expect(g->name_len + 2 > g->name_cap, 0))
-                        genome_grow_name(g, g->name_len + 2);
-                    g->name_pool[g->name_len++] = (char)(*p++);
-                }
-                if (p < end) {
-                    if (__builtin_expect(g->name_len + 2 > g->name_cap, 0))
-                        genome_grow_name(g, g->name_len + 2);
-                    g->name_pool[g->name_len++] = '\0';
-                    if (g->n_seqs >= g->cap_seqs) {
-                        g->cap_seqs *= 2u;
-                        g->recs = (SeqRec *)realloc(g->recs, (size_t)g->cap_seqs * sizeof(SeqRec));
-                    }
-                    cur_seq_off = g->seq_len;
-                    cur_seq_len = 0;
-                    g->recs[g->n_seqs].name = (char *)(uintptr_t)cur_name_off;
-                    g->recs[g->n_seqs].off  = cur_seq_off;
-                    g->recs[g->n_seqs].len  = 0;
-                    g->n_seqs++;
-                    if (*p == '\n') { state = 3; p++; }
-                    else { state = 2; p++; }
-                }
-            } else { // state == 2: skip rest of header line until '\n'
-                uint8_t *nl = (uint8_t *)memchr(p, '\n', (size_t)(end - p));
-                if (nl) { p = nl + 1; state = 3; }
-                else { p = end; }
+        // Fast AVX-512VBMI2 VPCOMPRESSB sequence body loop (>15 GB/s!)
+#if defined(__AVX512VBMI2__) && defined(__AVX512BW__)
+        while (p + 64 <= end) {
+            __m512i v = _mm512_loadu_si512((const void *)p);
+            __mmask64 m_gt = _mm512_cmpeq_epi8_mask(v, v_gt);
+            if (__builtin_expect(m_gt != 0ULL, 0)) break;
+            __mmask64 m_keep = _mm512_cmpgt_epu8_mask(v, v_sp);
+            uint32_t cnt = (uint32_t)_mm_popcnt_u64((uint64_t)m_keep);
+            if (__builtin_expect(g->seq_len + 64 > g->seq_cap, 0))
+                genome_grow_seq(g, g->seq_len + 64);
+            _mm512_mask_compressstoreu_epi8((void *)(g->seq_pool + g->seq_len), m_keep, v);
+            g->seq_len += cnt;
+            cur_seq_len += cnt;
+            p += 64;
+        }
+#endif
+        // Scalar cleanup until next '>' or EOF
+        while (p < end && *p != '>') {
+            const uint8_t *q = p;
+            while (q < end && *q > ' ' && *q != '>') q++;
+            size_t run = (size_t)(q - p);
+            if (run > 0) {
+                if (__builtin_expect(g->seq_len + run + 64 > g->seq_cap, 0))
+                    genome_grow_seq(g, g->seq_len + run + 64);
+                memcpy(g->seq_pool + g->seq_len, p, run);
+                g->seq_len += run;
+                cur_seq_len += (uint32_t)run;
+                p = q;
             }
+            while (p < end && *p <= ' ') p++;
         }
-    }
 
-    if (state == 3 && g->n_seqs > 0) {
-        if (g->seq_len + 64 > g->seq_cap) genome_grow_seq(g, g->seq_len + 64);
+        if (__builtin_expect(g->seq_len + 64 > g->seq_cap, 0))
+            genome_grow_seq(g, g->seq_len + 64);
         g->seq_pool[g->seq_len++] = '\0';
-        g->recs[g->n_seqs - 1u].len = cur_seq_len;
+        g->recs[sid].len = cur_seq_len;
     }
 
-    free(buf);
-    gzclose(gz);
+    raw_file_free(&raw);
     genome_build_ht(g);
     return g;
 }
@@ -260,7 +264,7 @@ static void *load_fasta_thread(void *arg) {
     return NULL;
 }
 
-// ---------- NUMA Topology Discovery (Pure Linux sysfs, zero libnuma-dev dependency) ----------
+// ---------- NUMA Topology Discovery & Parallel First-Touch Hugepage Clone ----------
 #define MAX_NUMA_NODES 16
 #define MAX_CPUS       512
 
@@ -331,42 +335,53 @@ static void detect_numa_topo(NumaTopo *topo, cpu_set_t *allowed) {
 
 typedef struct {
     int         cpu_id;
-    const char *src_t;
-    size_t      len_t;
-    const char *src_q;
-    size_t      len_q;
-    char       *dst_t;
-    size_t      cap_t;
-    char       *dst_q;
-    size_t      cap_q;
-} NumaCloneArg;
+    const char *src;
+    char       *dst;
+    size_t      beg;
+    size_t      end;
+} CopySliceArg;
 
-static char *numa_mmap_copy(const char *src, size_t len, size_t *out_cap) {
-    size_t cap = (len + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
-    if (cap < (2ULL << 20)) cap = 2ULL << 20;
-    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) { perror("mmap numa_arena"); exit(1); }
-#ifdef MADV_HUGEPAGE
-    madvise(p, cap, MADV_HUGEPAGE);
-#endif
-    memcpy(p, src, len); // first-touch fault on pinned NUMA node!
-    *out_cap = cap;
-    return (char *)p;
-}
-
-static void *numa_clone_thread(void *arg) {
-    NumaCloneArg *a = (NumaCloneArg *)arg;
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    CPU_SET(a->cpu_id, &cs);
-    pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
-
-    a->dst_t = numa_mmap_copy(a->src_t, a->len_t, &a->cap_t);
-    a->dst_q = numa_mmap_copy(a->src_q, a->len_q, &a->cap_q);
+static void *copy_slice_worker(void *arg) {
+    CopySliceArg *a = (CopySliceArg *)arg;
+    if (a->cpu_id >= 0) {
+        cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(a->cpu_id, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+    }
+    if (a->end > a->beg) {
+        memcpy(a->dst + a->beg, a->src + a->beg, a->end - a->beg);
+    }
     return NULL;
 }
 
-// ---------- Interval Storage & LPT Descending-Area Sorting ----------
+// Parallel multi-channel first-touch NUMA copy on 2 MiB hugepage boundaries!
+static char *numa_parallel_mmap_copy(const char *src, size_t len, const int *node_cpus, int n_node_cpus, size_t *out_cap) {
+    size_t cap = (len + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+    if (cap < (2ULL << 20)) cap = 2ULL << 20;
+    char *dst = (char *)anon_mmap_huge(cap);
+    *out_cap = cap;
+
+    int nth = n_node_cpus < 16 ? n_node_cpus : 16;
+    if (nth < 1) nth = 1;
+    size_t n_pages = (len + (2ULL << 20) - 1ULL) >> 21;
+    if ((size_t)nth > n_pages && n_pages > 0) nth = (int)n_pages;
+
+    CopySliceArg args[16];
+    pthread_t ths[16];
+    for (int i = 0; i < nth; i++) {
+        size_t p0 = ((size_t)i * n_pages) / (size_t)nth;
+        size_t p1 = ((size_t)(i + 1) * n_pages) / (size_t)nth;
+        args[i].cpu_id = (n_node_cpus > 0) ? node_cpus[i % n_node_cpus] : -1;
+        args[i].src    = src;
+        args[i].dst    = dst;
+        args[i].beg    = p0 << 21;
+        args[i].end    = (p1 << 21) < len ? (p1 << 21) : len;
+        pthread_create(&ths[i], NULL, copy_slice_worker, &args[i]);
+    }
+    for (int i = 0; i < nth; i++) pthread_join(ths[i], NULL);
+    return dst;
+}
+
+// ---------- Fast mmap/libdeflate Interval Parser & LPT Sorting ----------
 typedef struct {
     uint32_t qsid, tsid;
     uint32_t qbeg, qend;
@@ -382,84 +397,102 @@ static int cmp_interval_desc(const void *pa, const void *pb) {
     return 0;
 }
 
-static Interval *load_intervals(const char *path, const GenomeArena *tdict, const GenomeArena *qdict, size_t *out_n) {
-    gzFile fp = gzopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "[E::alnfill_fast] failed to open intervals: %s\n", path);
-        exit(1);
+static inline int parse_i64_fast(const uint8_t *s, size_t len, int64_t *out) {
+    if (len == 0) return 0;
+    size_t i = 0;
+    int neg = 0;
+    if (s[0] == '-') { neg = 1; i = 1; if (len == 1) return 0; }
+    else if (s[0] == '+') { i = 1; if (len == 1) return 0; }
+    uint64_t v = 0;
+    for (; i < len; i++) {
+        uint8_t c = s[i] - '0';
+        if (c > 9u) return 0; // header token like "Q_START" -> cleanly rejected!
+        v = v * 10u + c;
     }
-    gzbuffer(fp, 1 << 20);
+    *out = neg ? -(int64_t)v : (int64_t)v;
+    return 1;
+}
+
+static Interval *load_intervals(const char *path, const GenomeArena *tdict, const GenomeArena *qdict, size_t *out_n) {
+    RawFileBuf raw = fast_read_raw_file(path);
 
     size_t cap = 65536, n = 0;
     Interval *arr = (Interval *)malloc(cap * sizeof(Interval));
     if (!arr) { perror("malloc intervals"); exit(1); }
 
-    char line[4096];
-    while (gzgets(fp, line, sizeof(line)) != NULL) {
-        char *s = line;
-        while (*s && isspace((unsigned char)*s)) s++;
-        if (*s == '\0' || *s == '#') continue;
+    const uint8_t *p   = raw.data;
+    const uint8_t *end = raw.data + raw.len;
 
-        char *tok[10];
-        size_t tlen_s[10];
-        int nf = 0;
-        while (nf < 10 && *s) {
-            while (*s && isspace((unsigned char)*s)) s++;
-            if (!*s) break;
-            tok[nf] = s;
-            while (*s && !isspace((unsigned char)*s)) s++;
-            tlen_s[nf] = (size_t)(s - tok[nf]);
-            if (*s) *s++ = '\0';
-            nf++;
-        }
-        if (nf < 6) continue;
+    while (p < end) {
+        const uint8_t *nl   = (const uint8_t *)memchr(p, '\n', (size_t)(end - p));
+        const uint8_t *lend = nl ? nl : end;
 
-        uint32_t qsid = genome_lookup(qdict, tok[0], tlen_s[0]);
-        if (qsid == UINT32_MAX) {
-            fprintf(stderr, "[E::alnfill_fast] query sequence not found: %s\n", tok[0]);
-            exit(1);
-        }
-        uint32_t tsid = genome_lookup(tdict, tok[3], tlen_s[3]);
-        if (tsid == UINT32_MAX) {
-            fprintf(stderr, "[E::alnfill_fast] target sequence not found: %s\n", tok[3]);
-            exit(1);
-        }
+        const uint8_t *s = p;
+        while (s < lend && *s <= ' ') s++;
+        if (s < lend && *s != '#') {
+            const uint8_t *tok[10];
+            size_t tlen_s[10];
+            int nf = 0;
+            while (nf < 10 && s < lend) {
+                while (s < lend && *s <= ' ') s++;
+                if (s >= lend) break;
+                tok[nf] = s;
+                while (s < lend && *s > ' ') s++;
+                tlen_s[nf] = (size_t)(s - tok[nf]);
+                nf++;
+            }
+            int64_t qbeg = 0, qend = 0, tbeg = 0, tend = 0;
+            if (nf >= 6 &&
+                parse_i64_fast(tok[1], tlen_s[1], &qbeg) &&
+                parse_i64_fast(tok[2], tlen_s[2], &qend) &&
+                parse_i64_fast(tok[4], tlen_s[4], &tbeg) &&
+                parse_i64_fast(tok[5], tlen_s[5], &tend))
+            {
+                uint32_t qsid = genome_lookup(qdict, (const char *)tok[0], tlen_s[0]);
+                if (qsid == UINT32_MAX) {
+                    fprintf(stderr, "[E::alnfill_fast] query sequence not found: %.*s\n", (int)tlen_s[0], tok[0]);
+                    exit(1);
+                }
+                uint32_t tsid = genome_lookup(tdict, (const char *)tok[3], tlen_s[3]);
+                if (tsid == UINT32_MAX) {
+                    fprintf(stderr, "[E::alnfill_fast] target sequence not found: %.*s\n", (int)tlen_s[3], tok[3]);
+                    exit(1);
+                }
+                int64_t qbol = 0, qeol = 0, tbol = 0, teol = 0;
+                if (nf > 6) parse_i64_fast(tok[6], tlen_s[6], &qbol);
+                if (nf > 7) parse_i64_fast(tok[7], tlen_s[7], &qeol);
+                if (nf > 8) parse_i64_fast(tok[8], tlen_s[8], &tbol);
+                if (nf > 9) parse_i64_fast(tok[9], tlen_s[9], &teol);
 
-        int64_t qbeg = strtoll(tok[1], NULL, 10);
-        int64_t qend = strtoll(tok[2], NULL, 10);
-        int64_t tbeg = strtoll(tok[4], NULL, 10);
-        int64_t tend = strtoll(tok[5], NULL, 10);
-        int qbol = (nf > 6) ? (int)strtol(tok[6], NULL, 10) : 0;
-        int qeol = (nf > 7) ? (int)strtol(tok[7], NULL, 10) : 0;
-        int tbol = (nf > 8) ? (int)strtol(tok[8], NULL, 10) : 0;
-        int teol = (nf > 9) ? (int)strtol(tok[9], NULL, 10) : 0;
-
-        int64_t qlen = (int64_t)qdict->recs[qsid].len;
-        int64_t tlen = (int64_t)tdict->recs[tsid].len;
-        if (qbeg < qbol || qend + qeol > qlen || tbeg < tbol || tend + teol > tlen) {
-            fprintf(stderr, "[W::alnfill_fast] skip invalid gap: %s[%lld]:%lld[%d]-%lld[%d] x %s[%lld]:%lld[%d]-%lld[%d]\n",
-                    tok[0], (long long)qlen, (long long)qbeg, qbol, (long long)qend, qeol,
-                    tok[3], (long long)tlen, (long long)tbeg, tbol, (long long)tend, teol);
-            continue;
+                int64_t qlen = (int64_t)qdict->recs[qsid].len;
+                int64_t tlen = (int64_t)tdict->recs[tsid].len;
+                if (qbeg < qbol || qend + qeol > qlen || tbeg < tbol || tend + teol > tlen) {
+                    fprintf(stderr, "[W::alnfill_fast] skip invalid gap: %.*s[%lld]:%lld-%lld x %.*s[%lld]:%lld-%lld\n",
+                            (int)tlen_s[0], tok[0], (long long)qlen, (long long)qbeg, (long long)qend,
+                            (int)tlen_s[3], tok[3], (long long)tlen, (long long)tbeg, (long long)tend);
+                } else {
+                    if (n >= cap) {
+                        cap *= 2;
+                        arr = (Interval *)realloc(arr, cap * sizeof(Interval));
+                        if (!arr) { perror("realloc intervals"); exit(1); }
+                    }
+                    uint64_t ql = (qend > qbeg) ? (uint64_t)(qend - qbeg) : 0ULL;
+                    uint64_t tl = (tend > tbeg) ? (uint64_t)(tend - tbeg) : 0ULL;
+                    arr[n].qsid   = qsid;
+                    arr[n].tsid   = tsid;
+                    arr[n].qbeg   = (uint32_t)qbeg;
+                    arr[n].qend   = (uint32_t)qend;
+                    arr[n].tbeg   = (uint32_t)tbeg;
+                    arr[n].tend   = (uint32_t)tend;
+                    arr[n].weight = ql * tl;
+                    n++;
+                }
+            }
         }
-
-        if (n >= cap) {
-            cap *= 2;
-            arr = (Interval *)realloc(arr, cap * sizeof(Interval));
-            if (!arr) { perror("realloc intervals"); exit(1); }
-        }
-        uint64_t ql = (qend > qbeg) ? (uint64_t)(qend - qbeg) : 0ULL;
-        uint64_t tl = (tend > tbeg) ? (uint64_t)(tend - tbeg) : 0ULL;
-        arr[n].qsid   = qsid;
-        arr[n].tsid   = tsid;
-        arr[n].qbeg   = (uint32_t)qbeg;
-        arr[n].qend   = (uint32_t)qend;
-        arr[n].tbeg   = (uint32_t)tbeg;
-        arr[n].tend   = (uint32_t)tend;
-        arr[n].weight = ql * tl;
-        n++;
+        p = nl ? (nl + 1) : end;
     }
-    gzclose(fp);
+
+    raw_file_free(&raw);
     *out_n = n;
     return arr;
 }
@@ -511,7 +544,6 @@ static void *worker_main(void *arg) {
     WorkerArg *wa = (WorkerArg *)arg;
     SharedPool *pool = wa->pool;
 
-    // 1. Pin to assigned CPU BEFORE allocating thread-local LASTZ workspace (NUMA first-touch!)
     if (wa->cpu_id >= 0) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -532,10 +564,9 @@ static void *worker_main(void *arg) {
     const size_t n_iv = pool->n_intervals;
     const int timing = pool->collect_timing;
 
-    const size_t FLUSH_THRESH = 1u << 20; // 1 MiB streaming flush
+    const size_t FLUSH_THRESH = 1u << 20;
 
     for (;;) {
-        // Adaptive batching: chunk=1 for large intervals (weight >= 1e8), chunk=16 for tiny tail!
         size_t cur_hint = atomic_load_explicit(&pool->next_idx, memory_order_relaxed);
         if (cur_hint >= n_iv) break;
         size_t chunk = (ivs[cur_hint].weight >= 100000000ULL) ? 1u : 16u;
@@ -580,7 +611,7 @@ static void *worker_main(void *arg) {
 
 static void print_usage(FILE *f) {
     fprintf(f,
-        "\nUsage: alnfill_fast [options] ref.fa[.gz] qry.fa[.gz] intervals.txt\n"
+        "\nUsage: alnfill_fast [options] ref.fa[.gz] qry.fa[.gz] intervals.txt[.gz]\n"
         "High-performance in-process AVX-512 + NUMA LASTZ gap-filling engine\n"
         "(100%% bit-for-bit exact PAF:wfmash equivalence to upstream alnfill + LASTZ)\n\n"
         "Options:\n"
@@ -613,8 +644,8 @@ int main(int argc, char **argv) {
         switch (opt) {
             case 't': n_threads = atoi(optarg); break;
             case 'o': out_path = optarg; break;
-            case 'w': break; // drop-in compat (no temp files!)
-            case 'z': break; // drop-in compat
+            case 'w': break;
+            case 'z': break;
             case 'v': verbose = atoi(optarg); break;
             case 'P': collect_timing = 1; break;
             case 'V': puts(ALNFILL_FAST_VERSION); return 0;
@@ -644,13 +675,14 @@ int main(int argc, char **argv) {
 
     fast_lastz_global_init();
 
-    // Pin main & loader threads to NUMA node 0 so initial genome pages land natively on node 0!
+    // Pin main & loader threads to NUMA node 0 so initial 2 MiB hugepages land natively on node 0!
     if (topo.n_nodes >= 2 && topo.node_ncpus[0] > 0) {
         cpu_set_t cs0; CPU_ZERO(&cs0);
         for (int i = 0; i < topo.node_ncpus[0]; i++) CPU_SET(topo.node_cpus[0][i], &cs0);
         pthread_setaffinity_np(pthread_self(), sizeof(cs0), &cs0);
     }
-    // 1. Parallel 2-thread FASTA/gz loading (target & query simultaneously!)
+
+    // 1. Parallel 2-thread libdeflate + AVX-512VBMI2 FASTA loading!
     double t_load0 = now_sec();
     LoadArg la_t = { ref_path, NULL, 0.0 };
     LoadArg la_q = { qry_path, NULL, 0.0 };
@@ -663,7 +695,7 @@ int main(int argc, char **argv) {
     GenomeArena *qdict = la_q.out;
     double t_load_fa = now_sec() - t_load0;
 
-    // 2. Parse intervals & LPT descending-area sort
+    // 2. Fast mmap interval parse & LPT descending-area sort
     double t_iv0 = now_sec();
     size_t n_intervals = 0;
     Interval *intervals = load_intervals(iv_path, tdict, qdict, &n_intervals);
@@ -677,13 +709,12 @@ int main(int argc, char **argv) {
             qdict->n_seqs, qdict->seq_len / 1e6, la_q.elapsed,
             t_load_fa, n_intervals, t_load_iv);
 
-    // 3. Plan NUMA-balanced CPU pinning: physical cores first across all nodes, then HT siblings!
+    // 3. Plan NUMA-balanced CPU pinning
     int assign_cpu[MAX_CPUS];
     int assign_node[MAX_CPUS];
     int used_node[MAX_NUMA_NODES];
     memset(used_node, 0, sizeof(used_node));
 
-    // Build interleaved list of (cpu, node): first half of each node's CPUs (physical), then second half (HT)
     int ord_cpu[MAX_CPUS], ord_node[MAX_CPUS], ord_n = 0;
     int max_nc = 0;
     for (int nd = 0; nd < topo.n_nodes; nd++)
@@ -711,7 +742,7 @@ int main(int argc, char **argv) {
         used_node[assign_node[t]] = 1;
     }
 
-    // 4. Clone contiguous genome arenas onto each active NUMA node with 2 MiB huge pages (first-touch!)
+    // 4. Parallel 16-thread first-touch 2 MiB hugepage clone onto each non-zero NUMA node!
     double t_numa0 = now_sec();
     SharedPool pool;
     memset(&pool, 0, sizeof(pool));
@@ -725,8 +756,7 @@ int main(int argc, char **argv) {
     atomic_init(&pool.next_idx, 0);
     pthread_mutex_init(&pool.out_lock, NULL);
 
-    NumaCloneArg clones[MAX_NUMA_NODES];
-    pthread_t clone_th[MAX_NUMA_NODES];
+    size_t clone_cap_t[MAX_NUMA_NODES], clone_cap_q[MAX_NUMA_NODES];
     int cloned[MAX_NUMA_NODES];
     memset(cloned, 0, sizeof(cloned));
 
@@ -738,19 +768,11 @@ int main(int argc, char **argv) {
         pool.node_q_pool[0] = qdict->seq_pool;
         for (int nd = 1; nd < topo.n_nodes; nd++) {
             if (!used_node[nd]) continue;
-            clones[nd].cpu_id = topo.node_cpus[nd][0];
-            clones[nd].src_t  = tdict->seq_pool;
-            clones[nd].len_t  = tdict->seq_len;
-            clones[nd].src_q  = qdict->seq_pool;
-            clones[nd].len_q  = qdict->seq_len;
-            pthread_create(&clone_th[nd], NULL, numa_clone_thread, &clones[nd]);
+            pool.node_t_pool[nd] = numa_parallel_mmap_copy(
+                tdict->seq_pool, tdict->seq_len, topo.node_cpus[nd], topo.node_ncpus[nd], &clone_cap_t[nd]);
+            pool.node_q_pool[nd] = numa_parallel_mmap_copy(
+                qdict->seq_pool, qdict->seq_len, topo.node_cpus[nd], topo.node_ncpus[nd], &clone_cap_q[nd]);
             cloned[nd] = 1;
-        }
-        for (int nd = 0; nd < topo.n_nodes; nd++) {
-            if (!cloned[nd]) continue;
-            pthread_join(clone_th[nd], NULL);
-            pool.node_t_pool[nd] = clones[nd].dst_t;
-            pool.node_q_pool[nd] = clones[nd].dst_q;
         }
     } else {
         for (int nd = 0; nd < topo.n_nodes; nd++) {
@@ -812,8 +834,8 @@ int main(int argc, char **argv) {
 
     for (int nd = 0; nd < topo.n_nodes; nd++) {
         if (cloned[nd]) {
-            munmap(clones[nd].dst_t, clones[nd].cap_t);
-            munmap(clones[nd].dst_q, clones[nd].cap_q);
+            munmap(pool.node_t_pool[nd], clone_cap_t[nd]);
+            munmap(pool.node_q_pool[nd], clone_cap_q[nd]);
         }
     }
     pthread_mutex_destroy(&pool.out_lock);

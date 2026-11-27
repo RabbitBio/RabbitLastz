@@ -5,8 +5,9 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
-#include <zlib.h>
+
 #include "fast_engine.h"
+#include "fasta_io.h"
 
 typedef struct {
     char    *name;
@@ -15,35 +16,55 @@ typedef struct {
 } SimpleSeq;
 
 static SimpleSeq *read_all_fasta(const char *path, uint32_t *out_n) {
-    gzFile gz = gzopen(path, "rb");
-    if (!gz) { fprintf(stderr, "Cannot open %s: %s\n", path, strerror(errno)); exit(1); }
-    gzbuffer(gz, 1 << 20);
+    RawFileBuf raw = fast_read_raw_file(path);
+    const uint8_t *p   = raw.data;
+    const uint8_t *end = raw.data + raw.len;
+
     uint32_t cap = 16, n = 0;
     SimpleSeq *arr = (SimpleSeq *)calloc(cap, sizeof(SimpleSeq));
-    size_t scap = 0, slen = 0;
-    char line[65536];
-    while (gzgets(gz, line, sizeof(line)) != NULL) {
-        if (line[0] == '>') {
-            if (n > 0) { arr[n - 1].seq[slen] = '\0'; arr[n - 1].len = (uint32_t)slen; }
-            if (n >= cap) { cap *= 2; arr = (SimpleSeq *)realloc(arr, cap * sizeof(SimpleSeq)); }
-            char *p = line + 1;
-            while (*p && !isspace((unsigned char)*p)) p++;
-            *p = '\0';
-            arr[n].name = strdup(line + 1);
-            scap = 65536; slen = 0;
-            arr[n].seq = (char *)malloc(scap);
-            n++;
-        } else if (n > 0) {
-            for (char *p = line; *p; p++) {
-                if ((unsigned char)*p > ' ') {
-                    if (slen + 2 >= scap) { scap *= 2; arr[n - 1].seq = (char *)realloc(arr[n - 1].seq, scap); }
-                    arr[n - 1].seq[slen++] = *p;
-                }
-            }
+
+    const uint8_t *gt0 = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
+    if (!gt0) { raw_file_free(&raw); *out_n = 0; return arr; }
+    p = gt0;
+
+    while (p < end) {
+        p++; // skip '>'
+        const uint8_t *ns = p;
+        while (p < end && *p > ' ') p++;
+        size_t nlen = (size_t)(p - ns);
+        if (p < end && *p != '\n') {
+            const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(end - p));
+            p = nl ? (nl + 1) : end;
+        } else if (p < end) {
+            p++;
         }
+
+        if (n >= cap) { cap *= 2; arr = (SimpleSeq *)realloc(arr, cap * sizeof(SimpleSeq)); }
+        arr[n].name = (char *)malloc(nlen + 1);
+        memcpy(arr[n].name, ns, nlen);
+        arr[n].name[nlen] = '\0';
+
+        // Find next '>' to bound allocation tightly
+        const uint8_t *next_gt = (const uint8_t *)memchr(p, '>', (size_t)(end - p));
+        const uint8_t *seg_end = next_gt ? next_gt : end;
+        size_t max_slen = (size_t)(seg_end - p);
+        char *sbuf = (char *)malloc(max_slen + 1);
+        size_t slen = 0;
+        while (p < seg_end) {
+            const uint8_t *q = p;
+            while (q < seg_end && *q > ' ') q++;
+            size_t run = (size_t)(q - p);
+            if (run > 0) { memcpy(sbuf + slen, p, run); slen += run; p = q; }
+            while (p < seg_end && *p <= ' ') p++;
+        }
+        sbuf[slen] = '\0';
+        arr[n].seq = sbuf;
+        arr[n].len = (uint32_t)slen;
+        n++;
+        p = seg_end;
     }
-    if (n > 0) { arr[n - 1].seq[slen] = '\0'; arr[n - 1].len = (uint32_t)slen; }
-    gzclose(gz);
+
+    raw_file_free(&raw);
     *out_n = n;
     return arr;
 }
@@ -53,7 +74,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strncmp(argv[i], "--output=", 9) == 0) out_path = argv[i] + 9;
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) out_path = argv[++i];
-        else if (argv[i][0] == '-') { /* accept --format=PAF:wfmash --ambiguous=iupac */ }
+        else if (argv[i][0] == '-' && argv[i][1] != '\0') { /* accept --format=PAF:wfmash --ambiguous=iupac */ }
         else if (!t_path) t_path = argv[i];
         else if (!q_path) q_path = argv[i];
     }
