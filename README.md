@@ -26,29 +26,37 @@ Real orthologous chromosome alignments (`melGal5` `chr1` vs `galGal6` `chr1`), i
 | 5 Mbp × 5 Mbp `.fa.gz` / `.bgz.fa.gz` direct (`PAF:wfmash`) | `49.02 s` | — | **`5.66 s`** | **`2.65 s`** (`16t`) | **`8.66×` / `18.50×`** | `142.0 MB` → **`99.5 MB`** | **PASS** (`3,279` lines) |
 | 1,003 FastGA intervals (`dev_1k`, single-core kernel) | `44.56 s` | `8.44 s` | **`3.17 s`** | — | **`14.06×`** (`5.28×` AVX2) | — | **PASS** (`1,801` aligns) |
 
-### 2. Multi-Threaded Whole-Genome `alnfill_fast` & Joint `FastGA + LASTZ` Pipeline (72c / 144t)
+### 2. Cross-Species Whole-Genome `alnfill_fast` & Joint `FastGA + LASTZ` Pipeline (Dual Xeon 8373C, 72c / 144t)
 
-Verified **100% sorted PAF SHA-256 match** across **1,169,164 intervals / 2,456,570 gap alignments / 2.92 GB merged PAF**:
+Verified **100% sorted PAF SHA-256 equivalence** to upstream `alnfill` + `lastz 1.04.61` across mammals, birds, plants, and insects:
 
-| Whole-Genome Pair (~1.1 Gbp × 1.1 Gbp) | Intervals | Upstream `alnfill -t 72` | `alnfill_fast -t 72` | `alnfill_fast -t 144` (`-p` merged) | Gap-Fill Speedup (`72t` / `144t`) | End-to-End `FastGA + alngap + alnfill_fast` |
-|---|---:|---:|---:|---:|---:|---:|
-| `galGal6` × `melGal5` (Turkey) | `651,930` | `1,208.42 s` | **`40.57 s`** | **`34.54 s`** (`34.60 s`) | **`29.79×` / `34.99×`** | **`68.66 s`** (vs `1,242.48 s`, **`18.10×`**) |
-| `galGal6` × `Ficedula albicollis` | `265,977` | `496.96 s` | **`33.83 s`** | **`29.03 s`** (`29.06 s`) | **`14.69×` / `17.12×`** | **`65.88 s`** (vs `533.78 s`, **`8.10×`**) |
-| `galGal6` × `Passer domesticus` | `251,257` | `348.78 s` | **`28.76 s`** | **`24.61 s`** (`24.62 s`) | **`12.13×` / `14.17×`** | **`66.86 s`** (vs `391.02 s`, **`5.85×`**) |
+| Clade & Whole-Genome Pair | Genome Sizes | Intervals (`alngap`) | Gap Alignments | Upstream `alnfill -t 72` | `alnfill_fast -t 72` | `alnfill_fast -t 144` | Peak RSS (`72t`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Mammal**: Human `hg38` × Mouse `mm39` | `3.21 Gbp × 2.73 Gbp` | `130,714` | `539,930` | `~1,630 s` (`28.67 s` / 1,980 iv) | **`14.00 s`** (`9.23 s` align) | **`13.40 s`** (`8.60 s` align) | `13.77 GB` |
+| **Bird**: Turkey `melGal5` × Chicken `galGal6` | `1.13 Gbp × 1.07 Gbp` | `651,930` | `1,275,643` | `1,208.42 s` | **`48.51 s`** (`46.31 s` align) | **`46.01 s`** (`43.83 s` align) | `7.04 GB` |
+| **Plant**: Sorghum `NCBIv3` × Rice `IRGSP-1.0` | `709 Mbp × 374 Mbp` | `42,930` | `109,026` | `~239 s` (`10.87 s` / 1,951 iv) | **`5.49 s`** (`4.38 s` align) | **`5.53 s`** (`4.42 s` align) | `4.03 GB` |
+| **Insect**: *D. melanogaster* `dm6` × *D. yakuba* | `144 Mbp × 148 Mbp` | `37,362` | `211,715` | `82.82 s` (full) | **`7.20 s`** (`6.94 s` align) | **`6.97 s`** (`6.70 s` align) | `3.39 GB` |
+
+Additional cross-species standalone `fast_lastz` benchmarks (`cmp -s` 100% byte-identical across all runs):
+- **Insect full chromosome arm (`dm6 chr2L` `23.5 Mbp` × `dyak chr2L` `31.1 Mbp`, `12of19`)**: `391.18 s` (`lastz 1t`) → **`59.19 s`** (`1t`, `6.61×`) → **`11.03 s`** (`-t 32`, **`35.47×`**).
+- **Plant orthologous chromosomes (`Sorghum chr1` `20 Mbp` × `Rice chr3` `20 Mbp`, `12of19`)**: `162.99 s` (`lastz 1t`) → **`25.99 s`** (`1t`, `6.27×`) → **`4.20 s`** (`-t 32`, **`38.81×`**).
+- **Plant unmasked LTR repeat stress (`5 Mbp × 5 Mbp [unmask]`, `--seed=14of22`)**: `160.07 s`, `1,103.5 MB` (`lastz 1t`) → **`14.41 s`, `83.9 MB`** (`1t`, **`11.11×` speed, `13.2×` lower RSS**) → **`5.78 s`** (`-t 32`, **`27.69×`**).
+- **Mammal heavy seed (`hg38` `20 Mbp` × `mm39` `20 Mbp`, `--seed=14of22`)**: `51.47 s`, `1,226.7 MB` (`lastz 1t`) → **`19.49 s`, `198.7 MB`** (`1t`, `6.2×` lower RSS) → **`3.61 s`, `259.7 MB`** (`-t 32`, **`14.26×`**).
+- **Bird `[multiple]` (`10 × 500 kbp` × `5 Mbp`, `12of19`)**: `18.69 s` (`lastz 1t`) → **`2.91 s`** (`1t`) → **`0.43 s`** (`-t 32`, **`43.47×`**).
 
 ---
 
 ## Core Architecture & Algorithmic Innovations
 
-1. **Low-RSS Succinct `(RY, AG)` Rank-Select Target CSR & Zero-Sort Streaming Join (`fast_cli_bridge.c`)**:
-   - Compresses chromosome-scale `<= 24`-bit spaced-seed target tables (`12of19`, custom spaced seeds) into a `2 MiB` bitmask + `1 MiB` `POPCNT` rank directory + dense `uint32_t pos_arr[]`, eliminating both upstream LASTZ's `4^W` table (`1.07 GiB` on `14of22`) and intermediate `16 B/hit` DRAM radix-sort buffers — cutting `5 Mbp × 5 Mbp` Peak RSS to **`87–103 MB` (lower than upstream `lastz`)**.
-   - For `> 24`-bit seeds (`14of22`), uses a bounded-memory `64 kbp` query-tiled RY-bucket join (`87.4 MB` Peak RSS vs upstream's `1,070.1 MB`).
-   - Uses `AVX-512 BITALG` (`VPSHUFBITQMB`) 4-seed/iteration parallel bit-gather alongside `BMI2` `PEXT` and `AVX2` fallback paths.
-2. **Deterministic Multi-Threading (`--threads=N` / `-t N`) in Standalone `fast_lastz` (`fast_cli_bridge.c`, `lz_glue/lastz.c`)**:
-   - **Diagonal-Hash-Partitioned CSR Search**: Partitions `diag_tab[]` along 64-byte cache lines across threads in `1 Mbp` query super-tiles so each diagonal's `oldDiagEnd` state is exclusively owned without locks or atomics, then sorts surviving HSPs (`~0.35%`) by `(chunk, ord_lo)` to guarantee **100% bit-exact** order with `-t 1`.
-   - **Parallel `[multiple]` Target Partition Gapped Extension & Concurrent `+`/`-` Strand Execution**: Distributes target partitions across worker threads (`38.02×` speedup on multi-contig targets) and overlaps `+` strand `gapped_extend` with `-` strand `search + gapped_extend`.
+1. **Low-RSS Succinct `(RY, AG)` Rank-Select Target CSR & Bounded-Memory Tiled Join (`fast_cli_bridge.c`, `fast_engine.c`)**:
+   - Compresses chromosome-scale `<= 24`-bit spaced-seed target tables (`12of19`, custom spaced seeds) into a `2 MiB` bitmask + `1 MiB` `POPCNT` rank directory + dense `uint32_t pos_arr[]`, eliminating both upstream LASTZ's `4^W` table (`1.07 GiB` on `14of22`) and intermediate `16 B/hit` DRAM radix-sort buffers — supporting target/query sequences up to `4 Gbp` with `pos2_base` relative tile keys.
+   - For `> 24`-bit seeds (`14of22`) and large `alnfill_fast` intervals, uses adaptive `16 kbp` / `64 kbp` L1/L2-resident query tiles with 2-pass `9+9`-bit radix sort (`83.9–198.7 MB` Peak RSS vs upstream's `1.10–1.23 GB`), plus heavy-interval (`>= 64 Mbp^2`) `+`/`-` strand task splitting in `alnfill_fast` (`99.8%` worker load balance across 72 cores on Human × Mouse and Sorghum × Rice).
+   - Uses `AVX-512 BITALG` (`VPSHUFBITQMB`) 4-seed/iteration parallel bit-gather with immediate `seed_len - 1` soft-mask recovery and `TZCNT` lowercase run-skipping alongside `BMI2` `PEXT` and `AVX2` fallback paths.
+2. **Deterministic Multi-Threading (`--threads=N` / `-t N`) Across Both CSR and Heavy-Seed Tiled Modes (`fast_cli_bridge.c`, `lz_glue/lastz.c`)**:
+   - **Diagonal-Hash-Partitioned Search**: Partitions `diag_tab[]` along 64-byte cache lines across threads in `1 Mbp` query super-tiles (supporting both `<= 24`-bit CSR streaming and `> 24`-bit `14of22` tiled RY-bucket join) so each diagonal's `oldDiagEnd` state is exclusively owned without locks or atomics, then sorts surviving HSPs by `(chunk, ord_lo)` to guarantee **100% bit-exact** order with `-t 1`.
+   - **Parallel `[multiple]` Target Partition Gapped Extension & Concurrent `+`/`-` Strand Execution**: Distributes target partitions across worker threads (`43.47×` speedup on multi-contig targets) and overlaps `+` strand `gapped_extend` with `-` strand `search + gapped_extend`.
 3. **Dynamic 8-Class Zero-Call Leaf X-Drop (`AVX-512 VBMI+VNNI` / `AVX2`) & Segmented Kogge-Stone Gapped DP (`lz_glue/gapped_extend.c`)**:
-   - Uses 64-bp `AVX-512 VNNI` (`VPDPBUSD`) `int8` left lookahead + 32-lane `int16` prefix-max right scan in a zero-call leaf loop, plus a 32-lane (`AVX-512BW`) / 16-lane (`AVX2`) Segmented Kogge-Stone `int16` Y-drop gapped DP (`> 2.0 G cells/s/core`) with automatic 32-bit exact scalar fallback (`tls_sub32_ok`) for extreme score matrices or `--ydrop > 14000`.
+   - Uses 64-bp `AVX-512 VNNI` (`VPDPBUSD`) `int8` left lookahead (including `[multiple]` multi-contig mode via `-128` `NUL`-wall sentinel detection) + 32-lane `int16` prefix-max right scan in a zero-call leaf loop, plus a 32-lane (`AVX-512BW`) / 16-lane (`AVX2`) Segmented Kogge-Stone `int16` Y-drop gapped DP (`> 2.0 G cells/s/core`) with automatic 32-bit exact scalar fallback (`tls_sub32_ok`).
    - Accelerates dense gapped-extension sweep geometry via an $O(1)$ `8192-bp` vertical bitmap spatial index (`SpatialAlignIdx`), contiguous `_Thread_local` `SegArena`, vectorized Phase-A left-peeling, and run-length batched traceback.
 4. **Zero-Copy `.gz` / Parallel `bgzip` I/O, Direct SIMD PAF Formatter & `-p` Backbone Merge (`fasta_io.h`, `fast_engine.c`, `alnfill_fast.c`)**:
    - Multi-threaded `libdeflate` BGZF block decompression directly into `memfd_create` `MAP_SHARED` pages, plus single-pass `AVX-512VBMI2` (`VPCOMPRESSB`) FASTA loading.

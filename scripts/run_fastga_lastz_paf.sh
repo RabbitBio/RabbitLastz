@@ -119,27 +119,23 @@ stage_fastga_input() {
     fi
     local base
     base="$(basename "${src}")"
-    local ext=""
+    local ext=".fa"
     case "${base}" in
-        *.fasta.gz) ext=".fasta.gz" ;;
-        *.fna.gz)   ext=".fna.gz"   ;;
-        *.fa.gz)    ext=".fa.gz"    ;;
-        *.fasta)    ext=".fasta"    ;;
-        *.fna)      ext=".fna"      ;;
-        *.fa)       ext=".fa"       ;;
-        *)          ext=".fa"       ;;
+        *.gz) ext=".fa.gz" ;;
+        *)    ext=".fa"    ;;
     esac
     ln -sf "${src}" "${WORKDIR}/${role}${ext}"
     echo "${WORKDIR}/${role}${ext}"
 }
 
 T0=$(date +%s.%N)
-echo "[1/3] Running FastGA backbone alignment (threads=${THREADS})..." >&2
+FASTGA_T=$(( THREADS < 32 ? THREADS : 32 ))
+echo "[1/3] Running FastGA backbone alignment (threads=${FASTGA_T})..." >&2
 REF_FGA="$(stage_fastga_input "${REF_FA}" "Target")"
 QRY_FGA="$(stage_fastga_input "${QRY_FA}" "Query")"
 (
     cd "${WORKDIR}"
-    "${FASTGA}" -pafx -T"${THREADS}" -P"${WORKDIR}" "${QRY_FGA}" "${REF_FGA}" > "${WORKDIR}/Query_Target.paf"
+    "${FASTGA}" -pafx -T"${FASTGA_T}" -P"${WORKDIR}" "${QRY_FGA}" "${REF_FGA}" > "${WORKDIR}/Query_Target.paf"
 )
 T1=$(date +%s.%N)
 

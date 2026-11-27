@@ -47,4 +47,14 @@ int fast_lastz_align_pair(
     int collect_timing
 );
 
+// strand_mode: 0 = both strands, 1 = '+' strand only, 2 = '-' strand only
+int fast_lastz_align_pair_strand(
+    FastLastzCtx *ctx,
+    const char *t_name, uint32_t t_full_len, uint32_t t_beg, const char *t_seq, uint32_t t_len,
+    const char *q_name, uint32_t q_full_len, uint32_t q_beg, const char *q_seq, uint32_t q_len,
+    FastOutBuf *out,
+    int collect_timing,
+    int strand_mode
+);
+
 #endif

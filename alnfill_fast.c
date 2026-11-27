@@ -30,8 +30,22 @@ static double now_sec(void) {
 
 static double peak_rss_gb(void) {
     struct rusage ru;
-    getrusage(RUSAGE_SELF, &ru);
-    return (double)ru.ru_maxrss / (1024.0 * 1024.0);
+    double rss_kb = 0.0;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        rss_kb = (double)ru.ru_maxrss;
+    }
+    FILE *f = fopen("/proc/self/status", "r");
+    if (f) {
+        char line[256];
+        unsigned long hwm = 0, huge = 0;
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "VmHWM:", 6) == 0) sscanf(line + 6, "%lu", &hwm);
+            else if (strncmp(line, "HugetlbPages:", 13) == 0) sscanf(line + 13, "%lu", &huge);
+        }
+        fclose(f);
+        if ((double)(hwm + huge) > rss_kb) rss_kb = (double)(hwm + huge);
+    }
+    return rss_kb / (1024.0 * 1024.0);
 }
 
 // ---------- Contiguous 2 MiB Huge-Page FASTA Genome Arena + O(1) Name Hash Table ----------
@@ -417,6 +431,7 @@ typedef struct {
     uint32_t qbeg, qend;
     uint32_t tbeg, tend;
     uint64_t weight;
+    uint8_t  strand_mode; // 0 = both strands, 1 = '+' only, 2 = '-' only
 } Interval;
 
 static int cmp_interval_desc(const void *pa, const void *pb) {
@@ -501,21 +516,40 @@ static Interval *load_intervals(const char *path, const GenomeArena *tdict, cons
                             (int)tlen_s[0], tok[0], (long long)qlen, (long long)qbeg, (long long)qend,
                             (int)tlen_s[3], tok[3], (long long)tlen, (long long)tbeg, (long long)tend);
                 } else {
-                    if (n >= cap) {
+                    if (n + 2 >= cap) {
                         cap *= 2;
                         arr = (Interval *)realloc(arr, cap * sizeof(Interval));
                         if (!arr) { perror("realloc intervals"); exit(1); }
                     }
                     uint64_t ql = (qend > qbeg) ? (uint64_t)(qend - qbeg) : 0ULL;
                     uint64_t tl = (tend > tbeg) ? (uint64_t)(tend - tbeg) : 0ULL;
-                    arr[n].qsid   = qsid;
-                    arr[n].tsid   = tsid;
-                    arr[n].qbeg   = (uint32_t)qbeg;
-                    arr[n].qend   = (uint32_t)qend;
-                    arr[n].tbeg   = (uint32_t)tbeg;
-                    arr[n].tend   = (uint32_t)tend;
-                    arr[n].weight = ql * tl;
-                    n++;
+                    uint64_t w  = ql * tl;
+                    if (w >= 64000000ULL) {
+                        // Split heavy/monster intervals into independent '+' and '-' strand tasks
+                        // to halve tail straggler latency on large mammalian/plant TE deserts
+                        arr[n].qsid        = qsid;
+                        arr[n].tsid        = tsid;
+                        arr[n].qbeg        = (uint32_t)qbeg;
+                        arr[n].qend        = (uint32_t)qend;
+                        arr[n].tbeg        = (uint32_t)tbeg;
+                        arr[n].tend        = (uint32_t)tend;
+                        arr[n].weight      = (w + 1ULL) >> 1;
+                        arr[n].strand_mode = 1;
+                        n++;
+                        arr[n]             = arr[n - 1];
+                        arr[n].strand_mode = 2;
+                        n++;
+                    } else {
+                        arr[n].qsid        = qsid;
+                        arr[n].tsid        = tsid;
+                        arr[n].qbeg        = (uint32_t)qbeg;
+                        arr[n].qend        = (uint32_t)qend;
+                        arr[n].tbeg        = (uint32_t)tbeg;
+                        arr[n].tend        = (uint32_t)tend;
+                        arr[n].weight      = w;
+                        arr[n].strand_mode = 0;
+                        n++;
+                    }
                 }
             }
         }
@@ -599,7 +633,7 @@ static void *worker_main(void *arg) {
     for (;;) {
         size_t cur_hint = atomic_load_explicit(&pool->next_idx, memory_order_relaxed);
         if (cur_hint >= n_iv) break;
-        size_t chunk = (ivs[cur_hint].weight >= 100000000ULL) ? 1u : 16u;
+        size_t chunk = (ivs[cur_hint].weight >= 32000000ULL) ? 1u : 16u;
         size_t beg = atomic_fetch_add_explicit(&pool->next_idx, chunk, memory_order_relaxed);
         if (beg >= n_iv) break;
         size_t end = beg + chunk;
@@ -612,11 +646,11 @@ static void *worker_main(void *arg) {
             uint32_t tl = (iv->tend > iv->tbeg) ? (iv->tend - iv->tbeg) : 0u;
             uint32_t ql = (iv->qend > iv->qbeg) ? (iv->qend - iv->qbeg) : 0u;
 
-            fast_lastz_align_pair(
+            fast_lastz_align_pair_strand(
                 ctx,
                 tr->name, tr->len, iv->tbeg, t_pool + tr->off + iv->tbeg, tl,
                 qr->name, qr->len, iv->qbeg, q_pool + qr->off + iv->qbeg, ql,
-                &out, timing
+                &out, timing, (int)iv->strand_mode
             );
 
             if (out.len >= FLUSH_THRESH) {
