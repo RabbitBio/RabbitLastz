@@ -147,13 +147,13 @@ ALNGAP_T=$(( THREADS < 32 ? THREADS : 32 ))
 "${ALNGAP}" -t"${ALNGAP_T}" -e0 "${WORKDIR}/Query_Target.paf" > "${WORKDIR}/intervals.txt"
 T2=$(date +%s.%N)
 
-echo "[3/3] Filling gaps & merging PAF via alnfill_fast..." >&2
+echo "[3/3] Filling gaps & merging PAF via rabbitlastz-fill..." >&2
 "${ALNFILL_BIN}" -t "${THREADS}" -p "${WORKDIR}/Query_Target.paf" -o "${OUT_PAF}" \
     "${REF_FA}" "${QRY_FA}" "${WORKDIR}/intervals.txt"
 T3=$(date +%s.%N)
 
 awk -v t0="${T0}" -v t1="${T1}" -v t2="${T2}" -v t3="${T3}" 'BEGIN {
-    printf("[DONE] PAF ready: FastGA=%.2fs | alngap=%.2fs | alnfill_fast=%.2fs | Total=%.2fs\n",
+    printf("[DONE] PAF ready: FastGA=%.2fs | alngap=%.2fs | rabbitlastz-fill=%.2fs | Total=%.2fs\n",
            t1-t0, t2-t1, t3-t2, t3-t0) > "/dev/stderr"
 }'
 

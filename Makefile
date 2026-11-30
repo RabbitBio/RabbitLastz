@@ -145,10 +145,13 @@ install: rabbitlastz rabbitlastz-fill
 	install -d "$(DESTDIR)$(BINDIR)"
 	install -m 0755 rabbitlastz rabbitlastz-fill "$(DESTDIR)$(BINDIR)/"
 
+test: rabbitlastz rabbitlastz-fill dropin
+	python3 tests/run_regression.py
+
 clean:
 	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
 	      bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
 	      *.profraw *.profdata *.gcda *.gcno
 	rm -rf dropin
 
-.PHONY: all dropin install clean
+.PHONY: all dropin install test clean

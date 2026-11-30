@@ -1,0 +1,11 @@
+(((galGal6:0.0407994,cotJap2:0.075032):0.00678692,melGal5:0.0460563):0.18512923,(((falChe1:0.0024831,falPer1:0.00259406):0.0798053,aquChr2:0.0482412):0.00624518,((ficAlb2:0.0640719,(geoFor1:0.0551672,taeGut2:0.0446712):0.0146035):0.17526352,melUnd1:0.13278138):0.00317845):0.01933811);
+galGal6 ./data/galGal6.fa.gz
+melGal5 ./data/melGal5.fa.gz
+cotJap2 ./data/cotJap2.fa.gz
+aquChr2 ./data/aquChr2.fa.gz
+falChe1 ./data/falChe1.fa.gz
+falPer1 ./data/falPer1.fa.gz
+ficAlb2 ./data/ficAlb2.fa.gz
+taeGut2 ./data/taeGut2.fa.gz
+geoFor1 ./data/geoFor1.fa.gz
+melUnd1 ./data/melUnd1.fa.gz

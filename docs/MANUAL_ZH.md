@@ -1,6 +1,6 @@
 # RabbitLastz 中文用户手册
 
-**版本：** 1.1.1（完全兼容上游 `lastz 1.04.60`）  
+**版本：** 1.1.2（兼容上游整数评分 `lastz 1.04.60`，`score_type=I`）  
 **代码仓库：** https://github.com/RabbitBio/RabbitLastz  
 **English Manual:** [docs/MANUAL.md](MANUAL.md)
 
@@ -185,7 +185,7 @@ rabbitlastz-fill [选项] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 
 - **输入 `intervals.txt[.gz]`：** `alngap` 生成的 6 列空白分隔文本（0-based 左闭右开坐标）：
   `<qry_name> <qry_beg> <qry_end> <ref_name> <ref_beg> <ref_end>`
-- **输出：** 与 `alnfill` 100% 等价的 `PAF:wfmash` 记录（经面积加权 LPT 降序调度并对 `>= 64 Mbp^2` 重型区间拆分正负链独立并发任务）。
+- **输出：** 与 `alnfill` 100% 等价的 `PAF:wfmash` 记录（经面积加权 LPT 降序调度并对 `>= 6.4x10^7 bp^2`（如 `8 kbp x 8 kbp`）重型区间拆分正负链独立并发任务）。
 
 ### 4.3 分步运行 `FastGA + alngap + rabbitlastz-fill`
 
@@ -247,7 +247,8 @@ cactus-hal2maf ./jobStore ./birds.hal ./birds.maf.gz --refGenome galGal6 --noAnc
   - `rabbitlastz-fill`：添加 `-P` 参数查看各阶段 CPU 秒占比与线程负载均衡度；
   - `rabbitlastz`：设置环境变量 `RABBITLASTZ_PROFILE=1 ./rabbitlastz ...` 打印文件解压、建索引、种子+X-drop、有缺口延伸耗时与锚点数。
 - **验证输出完全一致性：**
-  - 单机模式（`rabbitlastz`）：直接运行 `cmp -s lastz_out.paf rabbitlastz_out.paf`（任意线程数下均逐字节相同）；
+  - 内置自动回归测试套件：运行 `make test`（或 `TEST_ALL_ISAS=1 make test` 同时覆盖 `scalar`、`avx2` 与 `native` 构建），自动校验边界参数、回溯内存上限、`--self` 及 `rabbitlastz-fill` 的跨线程 SHA-256 一致性；
+  - 单机模式（`rabbitlastz`）：直接运行 `cmp -s lastz_out.paf rabbitlastz_out.paf`（各线程数下逐字节相同）；
   - 全基因组空隙填充（`rabbitlastz-fill`）：因动态窃取任务导致输出行顺序随线程变化，排序后比对哈希：`LC_ALL=C sort out.paf | sha256sum` 与原版 `alnfill` 100% 一致。
 
 ---

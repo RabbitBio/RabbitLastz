@@ -1,6 +1,6 @@
 # RabbitLastz User Manual
 
-**Version:** 1.1.1 (compatible with upstream `lastz 1.04.60`)  
+**Version:** 1.1.2 (compatible with upstream `lastz 1.04.60`, `score_type=I`)  
 **Repository:** https://github.com/RabbitBio/RabbitLastz  
 **中文文档:** [docs/MANUAL_ZH.md](MANUAL_ZH.md)
 
@@ -235,7 +235,7 @@ rabbitlastz-fill [options] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-v INT` | `0` | Verbosity level. |
 | `-w STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -w`. |
 | `-z STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -z`. |
-| `-V`, `--version` | — | Print version (`rabbitlastz-fill 1.1.1`) and exit. |
+| `-V`, `--version` | — | Print version (`rabbitlastz-fill 1.1.2`) and exit. |
 | `-h`, `--help` | — | Print usage help and exit. |
 
 ### 4.2 Input Interval Format (`alngap`) and Output `PAF:wfmash` Format
@@ -335,6 +335,7 @@ RabbitLastz itself is strictly deterministic. Note that Progressive Cactus itera
 
 ### 6.3 Verifying Exact Output Equivalence
 
+- **Built-in Regression Suite (`make test`):** Verifies byte-identical upstream `lastz 1.04.60` SHA-256 digests (`--allocate:traceback`, negative/zero/extreme gap penalties, `--self`, `[multiple]`, and `rabbitlastz-fill`) across thread counts (`TEST_ALL_ISAS=1 make test` tests `scalar`, `avx2`, and `native` builds).
 - **Standalone CLI (`rabbitlastz` vs. `lastz 1.04.60`):** Direct byte-for-byte comparison:
   ```bash
   lastz target.fa query.fa --format=PAF:wfmash > ref.paf

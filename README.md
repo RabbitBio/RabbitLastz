@@ -2,16 +2,16 @@
 
 **Bit-Exact Acceleration of LASTZ on Multicore CPUs**
 
-[![Release: v1.1.1](https://img.shields.io/badge/Release-v1.1.1-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1.1)
+[![Release: v1.1.2](https://img.shields.io/badge/Release-v1.1.2-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)**
+Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)** | **[Benchmarks & Reproducibility](benchmarks/README.md)**
 
-**RabbitLastz** is a high-performance, bit-exact pairwise DNA sequence alignment suite compatible with **LASTZ (`1.04.60`)** for modern multicore CPUs (`AVX-512`, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through density-adaptive `(RY, AG)` seed indexing, lock-free deterministic diagonal partitioning, asymmetric SIMD ungapped X-drop filtering, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
+**RabbitLastz** is a high-performance pairwise DNA sequence alignment suite compatible with standard 32-bit integer-scoring **LASTZ (`1.04.60`, `score_type=I`)** for modern multicore CPUs (`AVX-512`, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through density-adaptive `(RY, AG)` seed indexing, lock-free deterministic diagonal partitioning, asymmetric SIMD ungapped X-drop filtering, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
 
 RabbitLastz provides two executables and zero-configuration drop-in wrappers with **zero external library dependencies** beyond standard `-lm -lpthread` (`libdeflate v1.22` is vendored):
 
-1. **`rabbitlastz`** — Standalone multi-threaded CLI supporting **all** `lastz 1.04.60` command-line options, sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `[nameparse=...]`), input formats (`.fa`, `.fq`, `.2bit`, `.nib`, `.hsx`, `.qdna`, plus transparent in-memory `.gz` and parallel `bgzip` decompression), and output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `general`), guaranteeing **100% byte-identical outputs (`cmp -s`)** to upstream single-threaded `lastz` across all thread counts (`-t/--threads`).
+1. **`rabbitlastz`** — Standalone multi-threaded CLI supporting standard `lastz 1.04.60` integer-scoring command-line options, sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `[nameparse=...]`), input formats (`.fa`, `.fq`, `.2bit`, `.nib`, `.hsx`, `.qdna`, plus transparent in-memory `.gz` and parallel `bgzip` decompression), and output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `general`), producing **byte-identical outputs (`cmp -s`)** to upstream single-threaded `lastz 1.04.60` across verified accelerated paths and automatic fallback modes (specialized flags or extreme/negative-open penalty schemes delegate transparently to embedded upstream `lastz 1.04.60` or exact 32-bit scalar routines).
 2. **`rabbitlastz-fill`** — In-memory, NUMA-aware whole-genome syntenic gap-filling engine replacing `alnfill` downstream of `FastGA + alngap`, featuring 2 MiB Transparent Huge Page genome arenas, per-socket first-touch NUMA replication, area-weighted LPT scheduling with heavy-interval strand splitting, and concurrent FastGA backbone PAF merging (`-p`), guaranteeing **100% sorted PAF SHA-256 identity** to upstream `alnfill`.
 3. **`dropin/` (`dropin/lastz`, `dropin/alnfill`)** — Automatically generated symlink directory enabling zero-configuration drop-in replacement in external multi-genome pipelines such as **Progressive Cactus** without overwriting system `lastz` installations.
 
@@ -80,6 +80,18 @@ cactus-hal2maf ./jobStore ./alignment.hal ./alignment.maf.gz --refGenome galGal6
 # Or run the unified FastGA -> alngap -> rabbitlastz-fill -> PAF (and optional -m MAF) script:
 ./scripts/run_fastga_lastz_paf.sh -t 72 ref.fa.gz qry.fa.gz whole_genome.paf
 ```
+
+### 5. Automated Regression Tests & Benchmark Reproducibility
+
+```bash
+# Run built-in correctness & edge-case regression suite (-t 1,2,4,8 + upstream SHA-256 checks)
+make test
+
+# Build and test all three instruction-set tiers (scalar, avx2, native)
+TEST_ALL_ISAS=1 make test
+```
+
+Full assembly accessions, deterministic chromosomal slice scripts, CLI commands, and verification hashes for reproducing all paper tables are provided in **[`benchmarks/README.md`](benchmarks/README.md)**.
 
 For full CLI flag tables, input/output specifications, tuning guidelines, and troubleshooting, see the **[English User Manual](docs/MANUAL.md)** or **[中文用户手册](docs/MANUAL_ZH.md)**.
 
