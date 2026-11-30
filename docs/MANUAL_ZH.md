@@ -1,6 +1,6 @@
 # RabbitLastz 中文用户手册
 
-**版本：** 1.0（完全兼容上游 `lastz 1.04.61`）  
+**版本：** 1.0（完全兼容上游 `lastz 1.04.60`）  
 **代码仓库：** https://github.com/RabbitBio/RabbitLastz  
 **English Manual:** [docs/MANUAL.md](MANUAL.md)
 
@@ -35,11 +35,11 @@
 
 ## 1. 工具组件概览
 
-RabbitLastz 面向现代多核 CPU 对高灵敏度序列比对工具 LASTZ 进行了系统重构与向量化加速，同时严格保持与原版 `lastz 1.04.61` 的输出一致性。默认编译会生成以下组件：
+RabbitLastz 面向现代多核 CPU 对高灵敏度序列比对工具 LASTZ 进行了系统重构与向量化加速，同时严格保持与原版 `lastz 1.04.60` 的输出一致性。默认编译会生成以下组件：
 
 | 组件名称 | 路径 | 功能定位 |
 |---|---|---|
-| **`rabbitlastz`** | `./rabbitlastz` | 独立命令行比对主程序，100% 兼容 `lastz 1.04.61` 全部参数、输入/输出格式与序列动作，新增确定性多线程（`-t`/`--threads`）与内存级 `.gz`/`bgzip` 直读。 |
+| **`rabbitlastz`** | `./rabbitlastz` | 独立命令行比对主程序，100% 兼容 `lastz 1.04.60` 全部参数、输入/输出格式与序列动作，新增确定性多线程（`-t`/`--threads`）与内存级 `.gz`/`bgzip` 直读。 |
 | **`rabbitlastz-fill`** | `./rabbitlastz-fill` | 面向 `FastGA + alngap` 混合全基因组比对流程的单进程、NUMA 感知空隙填充引擎（替代原版 `alnfill`）。 |
 | **`dropin/lastz`** | `./dropin/lastz` | 指向 `../rabbitlastz` 的软链接，供 Progressive Cactus 等写死 `lastz` 命令的外部流程通过 `PATH` 零改动挂载。 |
 | **`dropin/alnfill`** | `./dropin/alnfill` | 指向 `../rabbitlastz-fill` 的软链接，供调用 `alnfill` 的外部脚本无缝替换。 |
@@ -101,7 +101,7 @@ rabbitlastz <目标序列[[起始..终止]]][动作修饰符] [<查询序列[[�
 |---|---|---|
 | `-t <N>`, `--threads=<N>` | `1` | 并行工作线程数（`1..64`）。种子搜索与无缺口 X-drop 窗口最多使用 32 线程，`[multiple]` 多目标 contig 有缺口扩展最多使用 64 线程。 |
 
-- **100% 逐字节确定性保证：** 无论指定 `-t 1`、`-t 8` 还是 `-t 32`，`rabbitlastz` 的输出均与单线程及原版 `lastz 1.04.61` **逐字节完全一致（`cmp -s` 通过）**。
+- **100% 逐字节确定性保证：** 无论指定 `-t 1`、`-t 8` 还是 `-t 32`，`rabbitlastz` 的输出均与单线程及原版 `lastz 1.04.60` **逐字节完全一致（`cmp -s` 通过）**。
 - **草图组装使用提示：** 种子搜索阶段的多线程是在**单条查询序列内部**（长度 `>= 64 kbp` 时启用，达到 `N × 16 kbp` 时跑满 `N` 线程）切分窗口并行的。若比对两个含大量短 scaffold 的草图文件，建议将短 scaffold 较多的一端加上 `[multiple]` 放在 `<目标序列>` 位置，将连续性更好的一端放在 `<查询序列>` 位置。
 
 ### 3.3 输入格式、`.gz`/`bgzip` 直读与序列修饰符
@@ -156,7 +156,7 @@ rabbitlastz <目标序列[[起始..终止]]][动作修饰符] [<查询序列[[�
 
 ### 3.6 加速快路径范围与自动回退机制
 
-- **自动无缝回退：** 对于常规基因组比对之外的小众模式（如 `--self` 自比对、`--infer` 矩阵推断、`--targetcapsule`、`--twins`、`--trans=2`、`--noytrim`、动态词频掩蔽 `--masking`、`qdna` 量子序列或超出 16 位动态重定基安全范围的极端自定义矩阵），`rabbitlastz` 会自动切换到内嵌的原版 `lastz 1.04.61` 代码路径或 32 位精确标量 DP 执行，**无需用户手动干预，保证 100% 功能覆盖与结果准确**。
+- **自动无缝回退：** 对于常规基因组比对之外的小众模式（如 `--self` 自比对、`--infer` 矩阵推断、`--targetcapsule`、`--twins`、`--trans=2`、`--noytrim`、动态词频掩蔽 `--masking`、`qdna` 量子序列或超出 16 位动态重定基安全范围的极端自定义矩阵），`rabbitlastz` 会自动切换到内嵌的原版 `lastz 1.04.60` 代码路径或 32 位精确标量 DP 执行，**无需用户手动干预，保证 100% 功能覆盖与结果准确**。
 - **单序列长度上限：** 多序列 `[multiple]` 与全基因组模式总碱基数可超过 `4 Gbp`；但受 LASTZ 31 位有符号坐标约定限制，**单条连续染色体/序列**长度需小于 `2.14 Gbp`（`2^31 - 11` bp）。
 
 ---
@@ -255,7 +255,7 @@ cactus-hal2maf ./jobStore ./birds.hal ./birds.maf.gz --refGenome galGal6 --noAnc
 
 - **Q：在集群计算节点运行时报 `Illegal instruction (core dumped)`？**  
   **A：** 说明编译节点支持 `AVX-512`（默认 `ISA=native`），而实际调度的旧计算节点仅支持 `AVX2`。请使用 `make clean && make CC=gcc ISA=avx2 -j` 重新编译通用版本。
-- **Q：为什么运行 `./rabbitlastz --version` 返回退出码 `1` 并显示 `lastz (version 1.04.61 ...)`？**  
+- **Q：为什么运行 `./rabbitlastz --version` 返回退出码 `1` 并显示 `lastz (version 1.04.60 ...)`？**  
   **A：** 这是上游 `lastz` 的原生行为，且 Progressive Cactus 等外部框架会解析该版本字符串以校验兼容性，因此故意保持完全一致。
 - **Q：输入序列含有 `N` 或 `R/Y/W/S` 等简并碱基时报错退出怎么办？**  
   **A：** 与原版 `lastz` 默认策略一致，遇到简并碱基默认报错以提醒用户显式指定处理策略；请在命令行添加 `--ambiguous=iupac`（及 `--ambiguous=n`）。

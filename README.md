@@ -6,11 +6,11 @@
 
 Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)**
 
-**RabbitLastz** is a high-performance, bit-exact pairwise DNA sequence alignment suite compatible with **LASTZ (`1.04.61`)** for modern multicore CPUs (`AVX-512`, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through density-adaptive `(RY, AG)` seed indexing, lock-free deterministic diagonal partitioning, asymmetric SIMD ungapped X-drop filtering, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
+**RabbitLastz** is a high-performance, bit-exact pairwise DNA sequence alignment suite compatible with **LASTZ (`1.04.60`)** for modern multicore CPUs (`AVX-512`, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through density-adaptive `(RY, AG)` seed indexing, lock-free deterministic diagonal partitioning, asymmetric SIMD ungapped X-drop filtering, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
 
 RabbitLastz provides two executables and zero-configuration drop-in wrappers with **zero external library dependencies** beyond standard `-lm -lpthread` (`libdeflate v1.22` is vendored):
 
-1. **`rabbitlastz`** — Standalone multi-threaded CLI supporting **all** `lastz 1.04.61` command-line options, sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `[nameparse=...]`), input formats (`.fa`, `.fq`, `.2bit`, `.nib`, `.hsx`, `.qdna`, plus transparent in-memory `.gz` and parallel `bgzip` decompression), and output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `general`), guaranteeing **100% byte-identical outputs (`cmp -s`)** to upstream single-threaded `lastz` across all thread counts (`-t/--threads`).
+1. **`rabbitlastz`** — Standalone multi-threaded CLI supporting **all** `lastz 1.04.60` command-line options, sequence actions (`[multiple]`, `[start..end]`, `[unmask]`, `[revcomp]`, `[nameparse=...]`), input formats (`.fa`, `.fq`, `.2bit`, `.nib`, `.hsx`, `.qdna`, plus transparent in-memory `.gz` and parallel `bgzip` decompression), and output formats (`LAV`, `MAF`, `AXT`, `PAF`, `PAF:wfmash`, `CIGAR`, `SAM`, `softsam`, `GFA`, `BLASTN`, `general`), guaranteeing **100% byte-identical outputs (`cmp -s`)** to upstream single-threaded `lastz` across all thread counts (`-t/--threads`).
 2. **`rabbitlastz-fill`** — In-memory, NUMA-aware whole-genome syntenic gap-filling engine replacing `alnfill` downstream of `FastGA + alngap`, featuring 2 MiB Transparent Huge Page genome arenas, per-socket first-touch NUMA replication, area-weighted LPT scheduling with heavy-interval strand splitting, and concurrent FastGA backbone PAF merging (`-p`), guaranteeing **100% sorted PAF SHA-256 identity** to upstream `alnfill`.
 3. **`dropin/` (`dropin/lastz`, `dropin/alnfill`)** — Automatically generated symlink directory enabling zero-configuration drop-in replacement in external multi-genome pipelines such as **Progressive Cactus** without overwriting system `lastz` installations.
 
@@ -44,7 +44,7 @@ make install PREFIX=/usr/local
 `rabbitlastz` accepts all standard `lastz` options plus `-t <N>` / `--threads=<N>`, and reads uncompressed or `.gz` / `bgzip` files directly without external decompression pipes:
 
 ```bash
-# Single- or multi-threaded chromosome alignment (100% byte-identical to upstream lastz 1.04.61)
+# Single- or multi-threaded chromosome alignment (100% byte-identical to upstream lastz 1.04.60)
 ./rabbitlastz -t 32 target.fa.gz query.fa.gz --format=maf > alignments.maf
 
 # Multi-contig target alignment in PAF:wfmash format
@@ -100,4 +100,4 @@ Evaluated on a dual-socket Intel Xeon Platinum 8373C server (72 physical cores /
 
 ## License & Acknowledgements
 
-RabbitLastz is released under the [MIT License](LICENSE). It builds upon the upstream [LASTZ](https://github.com/lastz/lastz) (`1.04.61`) alignment framework developed by Bob Harris (Pennsylvania State University) and embeds [libdeflate](https://github.com/ebiggers/libdeflate) (`v1.22`, MIT License) by Eric Biggers for in-memory gzip/BGZF decompression.
+RabbitLastz is released under the [MIT License](LICENSE). It builds upon the upstream [LASTZ](https://github.com/lastz/lastz) (`1.04.60`) alignment framework developed by Bob Harris (Pennsylvania State University) and embeds [libdeflate](https://github.com/ebiggers/libdeflate) (`v1.22`, MIT License) by Eric Biggers for in-memory gzip/BGZF decompression.

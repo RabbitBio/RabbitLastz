@@ -1,6 +1,6 @@
 # RabbitLastz User Manual
 
-**Version:** 1.0 (compatible with upstream `lastz 1.04.61`)  
+**Version:** 1.0 (compatible with upstream `lastz 1.04.60`)  
 **Repository:** https://github.com/RabbitBio/RabbitLastz  
 **中文文档:** [docs/MANUAL_ZH.md](MANUAL_ZH.md)
 
@@ -40,11 +40,11 @@
 
 ## 1. Overview of Components
 
-RabbitLastz accelerates sensitive LASTZ DNA alignment on multicore CPUs while maintaining exact equivalence to upstream `lastz 1.04.61`. Building the repository produces:
+RabbitLastz accelerates sensitive LASTZ DNA alignment on multicore CPUs while maintaining exact equivalence to upstream `lastz 1.04.60`. Building the repository produces:
 
 | Component | Path | Purpose |
 |---|---|---|
-| **`rabbitlastz`** | `./rabbitlastz` | Standalone pairwise aligner supporting 100% of `lastz 1.04.61` options, transparent `.gz`/BGZF streaming, and deterministic multithreading (`-t` / `--threads`). |
+| **`rabbitlastz`** | `./rabbitlastz` | Standalone pairwise aligner supporting 100% of `lastz 1.04.60` options, transparent `.gz`/BGZF streaming, and deterministic multithreading (`-t` / `--threads`). |
 | **`rabbitlastz-fill`** | `./rabbitlastz-fill` | In-memory, NUMA-aware whole-genome gap-filling engine replacing `alnfill` in `FastGA + alngap` pipelines. |
 | **`dropin/lastz`** | `./dropin/lastz` | Symlink to `../rabbitlastz` for drop-in replacement in pipelines that invoke `lastz` by name (e.g., Progressive Cactus). |
 | **`dropin/alnfill`** | `./dropin/alnfill` | Symlink to `../rabbitlastz-fill` for drop-in replacement in scripts that invoke `alnfill` by name. |
@@ -131,7 +131,7 @@ RabbitLastz adds two equivalent flags to upstream `lastz`:
 |---|---|---|
 | `-t <N>`, `--threads=<N>` | `1` | Number of worker threads (`1` to `64`). Seed/X-drop windows use up to `32` threads per query super-tile; `[multiple]` gapped extension uses up to `64` threads across target contigs. |
 
-**Determinism Guarantee:** Regardless of thread count (`-t 1`, `-t 8`, `-t 32`), `rabbitlastz` emits **byte-for-byte identical output (`cmp -s`)** to `-t 1` and upstream `lastz 1.04.61`. Internally:
+**Determinism Guarantee:** Regardless of thread count (`-t 1`, `-t 8`, `-t 32`), `rabbitlastz` emits **byte-for-byte identical output (`cmp -s`)** to `-t 1` and upstream `lastz 1.04.60`. Internally:
 - Query sequences $\ge 64\text{ kbp}$ are processed in `1 Mbp` super-tiles where diagonal hash entries (`diag_tab[65536]`) are partitioned across threads in 64-byte cache-line blocks (`8` diagonals per cache line) and drained in exact chronological query order.
 - On `[multiple]` multi-contig targets, gapped extension is parallelized across non-overlapping target contigs and concatenated in ascending target order.
 - When aligning both strands without cross-strand top-K coupling (e.g., without `--queryhspbest`), forward-strand gapped extension overlaps concurrently with reverse-strand seed search while always emitting `+` alignments before `−` alignments.
@@ -164,7 +164,7 @@ RabbitLastz adds two equivalent flags to upstream `lastz`:
 
 ### 3.4 Core Alignment Options Reference
 
-All upstream `lastz 1.04.61` flags are supported (`./rabbitlastz --help=full` prints the exhaustive upstream list). Below are the most commonly used options:
+All upstream `lastz 1.04.60` flags are supported (`./rabbitlastz --help=full` prints the exhaustive upstream list). Below are the most commonly used options:
 
 | Category | Option | Default | Description |
 |---|---|---|---|
@@ -209,7 +209,7 @@ Select via `--format=<fmt>` and write to `stdout` or `--output=<file>`:
 
 RabbitLastz checks all active parameters before alignment:
 - **Accelerated Fast Path:** Single spaced/exact/transition seed of length `2..31` with `<= 15` `RY` bits and `<= 15` `AG` bits (covers `12of19`, `14of22`, `111111011111`, and standard custom seeds), DNA alphabet (`HOXD70`, `--match`, custom DNA score files with `xDrop <= 15000`), and standard score thresholds.
-- **Seamless Automatic Fallback:** Specialized modes (`--self`, `--mirror`, `--infer`, `--targetcapsule`, `--segments`, `--twins`, `--trans=2`, `--noytrim`, `--noxtrim`, `--word`/`--masking`, `--hspthresh=top:...`, `--qdna`, or extreme penalty matrices outside 16-bit rebasing bounds) automatically dispatch to the embedded upstream `lastz 1.04.61` engine or exact 32-bit scalar DP (`ydrop_one_sided_align_scalar32`) **transparently with zero user intervention**.
+- **Seamless Automatic Fallback:** Specialized modes (`--self`, `--mirror`, `--infer`, `--targetcapsule`, `--segments`, `--twins`, `--trans=2`, `--noytrim`, `--noxtrim`, `--word`/`--masking`, `--hspthresh=top:...`, `--qdna`, or extreme penalty matrices outside 16-bit rebasing bounds) automatically dispatch to the embedded upstream `lastz 1.04.60` engine or exact 32-bit scalar DP (`ydrop_one_sided_align_scalar32`) **transparently with zero user intervention**.
 - **Sequence Coordinate Bound:** Multi-contig targets (`[multiple]`) and `rabbitlastz-fill` multi-contig genome arenas support multi-gigabase assemblies (`> 4 Gbp` total), while any **single individual contiguous chromosome/contig** must be `< 2.14 Gbp` (`2^31 - 11` bp, matching LASTZ's standard 31-bit coordinate index).
 
 ---
@@ -335,7 +335,7 @@ RabbitLastz itself is strictly deterministic. Note that Progressive Cactus itera
 
 ### 6.3 Verifying Exact Output Equivalence
 
-- **Standalone CLI (`rabbitlastz` vs. `lastz 1.04.61`):** Direct byte-for-byte comparison:
+- **Standalone CLI (`rabbitlastz` vs. `lastz 1.04.60`):** Direct byte-for-byte comparison:
   ```bash
   lastz target.fa query.fa --format=PAF:wfmash > ref.paf
   ./rabbitlastz -t 32 target.fa query.fa --format=PAF:wfmash > test.paf
@@ -353,7 +353,7 @@ RabbitLastz itself is strictly deterministic. Note that Progressive Cactus itera
 
 - **Q: `Illegal instruction (core dumped)` when running on an older compute node?**  
   **A:** The binary was compiled with `ISA=native` on an `AVX-512` login node and executed on a compute node that only supports `AVX2`. Rebuild with `make clean && make CC=gcc ISA=avx2 -j`.
-- **Q: Why does `rabbitlastz --version` print `lastz (version 1.04.61 ...)` and exit with status 1?**  
+- **Q: Why does `rabbitlastz --version` print `lastz (version 1.04.60 ...)` and exit with status 1?**  
   **A:** Upstream LASTZ exits with status `1` on `--version` / `--help` and external pipelines (such as Progressive Cactus) parse the `lastz (version 1.04.x)` banner to verify compatibility. RabbitLastz intentionally preserves this exact behavior.
 - **Q: Why did `rabbitlastz` reject sequences containing `R`, `Y`, or `N` characters?**  
   **A:** Matching upstream `lastz` defaults, non-`ACGT` IUPAC ambiguity characters are rejected unless `--ambiguous=iupac` (and/or `--ambiguous=n`) is explicitly supplied on the command line.
