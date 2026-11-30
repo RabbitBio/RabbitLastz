@@ -2,6 +2,7 @@
 
 **Bit-Exact Acceleration of LASTZ on Multicore CPUs**
 
+[![Release: v1.1](https://img.shields.io/badge/Release-v1.1-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)**
@@ -53,6 +54,9 @@ make install PREFIX=/usr/local
 
 # Heavy spaced seed (14of22) with bounded memory (up to 13.1x lower peak RSS than upstream lastz)
 ./rabbitlastz -t 32 target.fa query.fa --seed=14of22 --format=PAF:wfmash > heavy.paf
+
+# Chromosome or multi-contig self-alignment (--self, natively accelerated in v1.1)
+./rabbitlastz -t 32 chr.fa.gz --self --format=maf > self_alignments.maf
 ```
 
 ### 3. Zero-Configuration Drop-In for Progressive Cactus
@@ -91,6 +95,8 @@ Evaluated on a dual-socket Intel Xeon Platinum 8373C server (72 physical cores /
 | **Standalone (`12of19`)** | Insect `chr2L` (`23.5M x 31.1M`) | `381.14 s` (`1t`) | `56.52 s` (`1t`) / **`10.86 s` (`32t`)** | **`6.74x` (`1t`) / `35.10x` (`32t`)**, `cmp -s` exact |
 | **Standalone (`12of19`)** | Plant LTR (`20M x 20M`) | `154.46 s` (`1t`) | `24.77 s` (`1t`) / **`4.13 s` (`32t`)** | **`6.24x` (`1t`) / `37.40x` (`32t`)**, `cmp -s` exact |
 | **Standalone (`14of22`)** | Plant unmasked (`5M x 5M`) | `135.93 s` (`1,077 MiB`) | `14.16 s` (`82 MiB`) / **`5.62 s` (`32t`)** | **`9.60x` (`1t`) / `24.19x` (`32t`)**, **`13.1x` lower RSS** |
+| **Self-Alignment (`--self`)** | Insect `chr2L` (`23.5 Mbp`) | `252.99 s` (`1t`) | `46.45 s` (`1t`) / **`6.71 s` (`32t`)** | **`5.45x` (`1t`) / `37.70x` (`32t`)**, `cmp -s` exact |
+| **Self-Alignment (`--self`)** | Plant unmasked (`2.0 Mbp`) | `108.40 s` (`1t`) | `10.16 s` (`1t`) / **`5.31 s` (`32t`)** | **`10.67x` (`1t`) / `20.43x` (`32t`)**, `cmp -s` exact |
 | **FastGA Gap Fill (`72t`)** | Bird (`melGal5 x galGal6`, 651,930 gaps) | `962.86 s` (`alnfill`) | **`50.82 s`** (`47.49 s` at `144t`) | **`18.95x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |
 | **FastGA Gap Fill (`72t`)** | Mammal (`hg38 x mm39`, 130,714 gaps) | `213.18 s` (`alnfill`) | **`14.31 s`** (`13.99 s` at `144t`) | **`14.90x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |
 | **FastGA Gap Fill (`72t`)** | Plant (`Sorghum x Rice`, 42,930 gaps) | `86.82 s` (`alnfill`) | **`5.62 s`** (`5.59 s` at `144t`) | **`15.45x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |

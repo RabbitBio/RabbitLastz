@@ -908,7 +908,6 @@ int fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq
     if (query != NULL && (query->fileType == seq_type_qdna || query->choresFile != NULL)) return 0;
     if (p->choresFilename != NULL) return 0;
     if (p->upperCharToBits != upper_nuc_to_bits) return 0;
-    if (p->selfCompare || p->mirrorHSP) return 0;
 #ifndef forbidBandWidth
     if (p->bandWidth != 0) return 0;
 #endif
@@ -2488,6 +2487,335 @@ static void cli_search_csr_st(
 #undef CSR_PROBE_ONE
 }
 
+// ---------- Exact --self Upper-Triangle Helpers & Specialized CSR Search ----------
+// In pos_arr[b .. e), positions are stored in strictly descending pos1 order.
+// Returns the first index x in [b, e] such that parr[x] < lim1 (or e if none).
+static inline uint32_t cli_csr_first_lt(
+    const uint32_t * restrict parr,
+    uint32_t b, uint32_t e, uint32_t lim1
+) {
+    if (parr[e - 1u] >= lim1) return e;
+    if (parr[b] < lim1)       return b;
+    uint32_t lo = b, hi = e - 1u;
+    while (hi - lo > 1u) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (parr[mid] >= lim1) lo = mid;
+        else                   hi = mid;
+    }
+    return hi;
+}
+
+static inline uint32_t cli_self_part_lim1(
+    const seqpartition *sp,
+    uint32_t s2,
+    uint32_t seed_len,
+    uint32_t * restrict p_ix
+) {
+    const partition * restrict pp = sp->p;
+    const uint32_t n_part = sp->len;
+    uint32_t ix = *p_ix;
+    if (__builtin_expect(!(ix < n_part && s2 > pp[ix].sepBefore && s2 < pp[ix].sepAfter), 0)) {
+        if (ix + 1u < n_part && s2 > pp[ix + 1u].sepBefore && s2 < pp[ix + 1u].sepAfter) {
+            ix++;
+        } else {
+            uint32_t lo = 0u, hi = n_part;
+            while (hi - lo > 1u) {
+                uint32_t mid = lo + ((hi - lo) >> 1);
+                if (s2 < pp[mid].sepBefore) hi = mid;
+                else                        lo = mid;
+            }
+            ix = lo;
+        }
+        *p_ix = ix;
+    }
+    uint64_t v = (uint64_t)pp[ix].sepBefore + (uint64_t)pp[ix].sepAfter + (uint64_t)seed_len - (uint64_t)s2;
+    return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+}
+
+static inline uint32_t cli_self_lim1(
+    uint32_t pos2,
+    int self_mode,
+    uint64_t opp_sum,
+    uint32_t seed_len,
+    const seqpartition *sp,
+    uint32_t * restrict p_ix
+) {
+    if (self_mode == 1) return pos2;
+    if (self_mode == 2) {
+        uint64_t v = opp_sum - (uint64_t)pos2;
+        return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+    }
+    return cli_self_part_lim1(sp, pos2 - seed_len, seed_len, p_ix);
+}
+
+static uint32_t cli_filter_self_packed_hits(
+    CliPackedHit * restrict hits,
+    uint32_t n_hits,
+    uint32_t pos2_base,
+    int self_mode,
+    uint64_t opp_sum,
+    uint32_t seed_len,
+    const seqpartition *q_sp
+) {
+    uint32_t dst = 0;
+    if (self_mode == 1) {
+        for (uint32_t i = 0; i < n_hits; i++) {
+            uint32_t p2 = pos2_base + (hits[i].key >> 4);
+            if (hits[i].pos1 < p2) hits[dst++] = hits[i];
+        }
+    } else if (self_mode == 2) {
+        for (uint32_t i = 0; i < n_hits; i++) {
+            uint32_t p2 = pos2_base + (hits[i].key >> 4);
+            uint64_t v  = opp_sum - (uint64_t)p2;
+            uint32_t lim1 = (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+            if (hits[i].pos1 < lim1) hits[dst++] = hits[i];
+        }
+    } else {
+        uint32_t part_ix = 0;
+        for (uint32_t i = 0; i < n_hits; i++) {
+            uint32_t p2 = pos2_base + (hits[i].key >> 4);
+            uint32_t lim1 = cli_self_part_lim1(q_sp, p2 - seed_len, seed_len, &part_ix);
+            if (hits[i].pos1 < lim1) hits[dst++] = hits[i];
+        }
+    }
+    return dst;
+}
+
+static inline uint32_t cli_tile_max_lim1(
+    uint32_t tb, uint32_t te,
+    int self_mode,
+    uint64_t opp_sum,
+    uint32_t seed_len,
+    const seqpartition *q_sp
+) {
+    if (self_mode == 0) return UINT32_MAX;
+    if (self_mode == 1) return te;
+    if (self_mode == 2) {
+        uint32_t p2_min = (tb + 1u > seed_len) ? (tb + 1u) : seed_len;
+        uint64_t v = opp_sum - (uint64_t)p2_min;
+        return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+    }
+    if (te <= seed_len || q_sp == NULL || q_sp->p == NULL || q_sp->len == 0u) return UINT32_MAX;
+    uint32_t s2_max = te - seed_len;
+    const partition * restrict pp = q_sp->p;
+    uint32_t lo = 0u, hi = q_sp->len;
+    while (hi - lo > 1u) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (s2_max <= pp[mid].sepBefore) hi = mid;
+        else                             lo = mid;
+    }
+    uint64_t v = (uint64_t)pp[lo].sepAfter + (uint64_t)seed_len;
+    return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+}
+
+static void cli_search_csr_st_self(
+    FastCliEngine *ctx,
+    const u8 *t_v, const u8 *t_cls, uint32_t t_len,
+    const u8 *q_v, const u8 *q_cls, uint32_t q_len,
+    hitprocinfo *hp,
+    int self_mode,
+    uint64_t opp_sum,
+    const seqpartition *q_sp
+) {
+    cli_reset_diag_hash(ctx);
+    cli_ensure_stream(ctx, CLI_STREAM_BATCH * 2u);
+
+    const uint32_t seed_len   = ctx->seed_len;
+    const uint32_t ag_bits    = ctx->ag_bits;
+    const uint32_t with_trans = ctx->with_trans;
+    const uint64_t mask_ry    = ctx->mask_ry;
+    const uint64_t mask_ag    = ctx->mask_ag;
+    const uint64_t * restrict bm   = ctx->csr_bm;
+    const uint32_t * restrict rnk  = ctx->csr_rank;
+    const uint32_t * restrict coff = ctx->csr_off;
+    const uint32_t * restrict parr = ctx->pos_arr;
+    const uint16_t * restrict r2b  = ctx->rank_to_ag_bit;
+
+    uint32_t n_sh    = 0;
+    uint32_t st_base = 0;
+    uint32_t part_ix = 0;
+
+#define CSR_PROBE_ONE_SELF(ry_val, qag_val, pos2_val) \
+    do { \
+        uint32_t _ry_sh = (uint32_t)(ry_val) << ag_bits; \
+        uint32_t _qag   = (uint32_t)(qag_val); \
+        uint32_t _p2    = (uint32_t)(pos2_val); \
+        uint32_t _lim1  = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix); \
+        if (__builtin_expect(_p2 - st_base >= (1u << 24), 0)) { \
+            if (n_sh > 0u) { \
+                cli_flush_stream_hits(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, st_base, n_sh, hp); \
+                n_sh = 0; \
+            } \
+            st_base = _p2; \
+        } \
+        uint32_t _p2sh  = (_p2 - st_base) << 4; \
+        uint32_t _k0    = _ry_sh | _qag; \
+        if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) { \
+            uint32_t _g = cli_csr_gid(bm, rnk, _k0); \
+            uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+            uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1); \
+            if (_s < _e) { \
+                if (__builtin_expect(n_sh + (_e - _s) > ctx->stream_cap, 0)) \
+                    cli_ensure_stream(ctx, n_sh + (_e - _s) + 4096u); \
+                CliPackedHit * restrict _sh = ctx->stream_hits; \
+                for (uint32_t _x = _s; _x < _e; _x++) { \
+                    _sh[n_sh].key  = _p2sh; \
+                    _sh[n_sh].pos1 = parr[_x]; \
+                    n_sh++; \
+                } \
+            } \
+        } \
+        if (with_trans == 1u) { \
+            for (uint32_t _r = 0; _r < ag_bits; _r++) { \
+                uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]); \
+                if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) { \
+                    uint32_t _g = cli_csr_gid(bm, rnk, _kt); \
+                    uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1); \
+                    if (_s < _e) { \
+                        if (__builtin_expect(n_sh + (_e - _s) > ctx->stream_cap, 0)) \
+                            cli_ensure_stream(ctx, n_sh + (_e - _s) + 4096u); \
+                        CliPackedHit * restrict _sh = ctx->stream_hits; \
+                        for (uint32_t _x = _s; _x < _e; _x++) { \
+                            _sh[n_sh].key  = _p2sh; \
+                            _sh[n_sh].pos1 = parr[_x]; \
+                            n_sh++; \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+        if (__builtin_expect(n_sh >= CLI_STREAM_BATCH, 0)) { \
+            cli_flush_stream_hits(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, st_base, n_sh, hp); \
+            n_sh    = 0; \
+            st_base = _p2; \
+        } \
+    } while (0)
+
+    uint64_t w = 0;
+    uint32_t run = 0;
+    uint32_t i = 0;
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+    const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+    const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+    uint8_t bbuf[64] __attribute__((aligned(64)));
+#if defined(__AVX512BITALG__)
+    const __m512i v_bit0   = _mm512_set1_epi8(1);
+    const __m512i v_bit1   = _mm512_set1_epi8(2);
+    const __m512i v_ctl_ry = _mm512_load_si512((const void *)ctx->ctl_ry);
+    const __m512i v_ctl_ag = _mm512_load_si512((const void *)ctx->ctl_ag);
+    const uint64_t rym4    = ctx->ry_mask4;
+    const uint64_t agm4    = ctx->ag_mask4;
+    static const uint64_t sh_init[8] __attribute__((aligned(64))) = { 0,0, 1,1, 2,2, 3,3 };
+    const __m512i v_sh0 = _mm512_load_si512((const void *)sh_init);
+    const __m512i v_sh4 = _mm512_set1_epi64(4);
+    uint64_t ry_prev = 0, ag_prev = 0;
+    uint32_t bitalg_ready = 0;
+#endif
+
+    for (; i + 64u <= q_len; i += 64u) {
+        __m512i v_in  = _mm512_loadu_si512((const void *)(q_v + i));
+        __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
+        __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
+        if (bad == 0xFFFFFFFFFFFFFFFFULL) {
+            run = 0; w = 0;
+#if defined(__AVX512BITALG__)
+            ry_prev = 0; ag_prev = 0; bitalg_ready = 0;
+#endif
+            continue;
+        }
+#if defined(__AVX512BITALG__)
+        uint64_t ry_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit0);
+        uint64_t ag_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit1);
+        if (bad == 0ULL && run >= seed_len - 1u && bitalg_ready) {
+            uint64_t ry_lo = (ry_prev >> 32) | (ry_cur << 32);
+            uint64_t ag_lo = (ag_prev >> 32) | (ag_cur << 32);
+            __m512i v_ry_lo = _mm512_set1_epi64((long long)ry_lo);
+            __m512i v_ag_lo = _mm512_set1_epi64((long long)ag_lo);
+            __m512i v_sh = v_sh0;
+            for (uint32_t k = 0; k < 32u; k += 4u) {
+                uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_lo, v_sh), v_ctl_ry) & rym4;
+                uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_lo, v_sh), v_ctl_ag) & agm4;
+                v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                CSR_PROBE_ONE_SELF(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                CSR_PROBE_ONE_SELF((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                CSR_PROBE_ONE_SELF((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                CSR_PROBE_ONE_SELF(r4 >> 48,             a4 >> 48,             i + k + 4u);
+            }
+            __m512i v_ry_hi = _mm512_set1_epi64((long long)ry_cur);
+            __m512i v_ag_hi = _mm512_set1_epi64((long long)ag_cur);
+            v_sh = v_sh0;
+            for (uint32_t k = 32u; k < 64u; k += 4u) {
+                uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_hi, v_sh), v_ctl_ry) & rym4;
+                uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_hi, v_sh), v_ctl_ag) & agm4;
+                v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                CSR_PROBE_ONE_SELF(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                CSR_PROBE_ONE_SELF((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                CSR_PROBE_ONE_SELF((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                CSR_PROBE_ONE_SELF(r4 >> 48,             a4 >> 48,             i + k + 4u);
+            }
+            _mm512_store_si512((void *)bbuf, v_b2);
+            for (uint32_t k = 64u - (seed_len - 1u); k < 64u; k++) w = (w << 2) | (uint64_t)bbuf[k];
+            run += 64u;
+            ry_prev = ry_cur;
+            ag_prev = ag_cur;
+            bitalg_ready = 1u;
+            continue;
+        }
+#endif
+        _mm512_store_si512((void *)bbuf, v_b2);
+        if (bad == 0ULL) {
+            uint32_t k = 0;
+            if (run < seed_len - 1u) {
+                uint32_t need = (seed_len - 1u) - run;
+                for (; k < need; k++) w = (w << 2) | (uint64_t)bbuf[k];
+            }
+            for (; k < 64u; k++) {
+                w = (w << 2) | (uint64_t)bbuf[k];
+                CSR_PROBE_ONE_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+            }
+            run += 64u;
+        } else {
+            uint64_t bm_bad = (uint64_t)bad;
+            for (uint32_t k = 0; k < 64u; k++) {
+                if ((bm_bad >> k) & 1ULL) {
+                    run = 0; w = 0;
+                    k += (uint32_t)__builtin_ctzll(~(bm_bad >> k)) - 1u;
+                } else {
+                    w = (w << 2) | (uint64_t)bbuf[k];
+                    run++;
+                    if (run >= seed_len) {
+                        CSR_PROBE_ONE_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                    }
+                }
+            }
+        }
+#if defined(__AVX512BITALG__)
+        ry_prev = ry_cur;
+        ag_prev = ag_cur;
+        bitalg_ready = 1u;
+#endif
+    }
+#endif
+
+    const s8 *u2b = upper_nuc_to_bits;
+    for (; i < q_len; i++) {
+        int8_t b = u2b[q_v[i]];
+        if (b < 0) { run = 0; w = 0; continue; }
+        w = (w << 2) | (uint64_t)(uint8_t)b;
+        run++;
+        if (run >= seed_len) {
+            CSR_PROBE_ONE_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + 1u);
+        }
+    }
+
+    if (n_sh > 0u) {
+        cli_flush_stream_hits(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, st_base, n_sh, hp);
+    }
+#undef CSR_PROBE_ONE_SELF
+}
+
 // ---------- Deterministic Multi-Threaded CSR Search (Exact hDiag-Cacheline Partitioning) ----------
 typedef struct {
     uint32_t pos1;
@@ -2557,25 +2885,29 @@ static __attribute__((noinline)) uint32_t cli_s2_join_tiled_buf(
     uint32_t * restrict ag_next32,
     CliPackedHit **p_hits_a,
     CliPackedHit **p_hits_b,
-    uint32_t *p_hits_cap
+    uint32_t *p_hits_cap,
+    uint32_t tile_max_lim1
 );
 
 typedef struct {
-    FastCliEngine    *ctx;
-    const u8         *t_v;
-    const u8         *t_cls;
-    uint32_t          t_len;
-    const u8         *q_v;
-    const u8         *q_cls;
-    uint32_t          q_len;
-    hitprocinfo      *hp;
-    int               nth;
-    int               use_tiled;
-    pthread_barrier_t bar;
-    MtHitVec          outbox[CLI_MAX_THREADS][CLI_MAX_THREADS];
-    MtHspVec          whsps[CLI_MAX_THREADS];
-    MtHspOut         *merge_buf;
-    uint32_t          merge_cap;
+    FastCliEngine       *ctx;
+    const u8            *t_v;
+    const u8            *t_cls;
+    uint32_t             t_len;
+    const u8            *q_v;
+    const u8            *q_cls;
+    uint32_t             q_len;
+    hitprocinfo         *hp;
+    int                  nth;
+    int                  use_tiled;
+    int                  self_mode;
+    uint64_t             opp_sum;
+    const seqpartition  *q_sp;
+    pthread_barrier_t    bar;
+    MtHitVec             outbox[CLI_MAX_THREADS][CLI_MAX_THREADS];
+    MtHspVec             whsps[CLI_MAX_THREADS];
+    MtHspOut            *merge_buf;
+    uint32_t             merge_cap;
 } MtCsrShared;
 
 typedef struct {
@@ -2654,9 +2986,15 @@ static void *cli_csr_mt_worker(void *arg) {
                     uint32_t n_q = cli_extract_seeds_range(ctx, q_v, tb, te, p2_base, 1u, l_tmp_pack, l_ry_cur);
                     if (n_q == 0u) continue;
                     cli_scatter_pk32(l_tmp_pack, n_q, ctx->ry_buckets, ag_bits, l_ry_off, l_ry_cur, l_pk32);
+                    uint32_t tmax_lim1 = cli_tile_max_lim1(tb, te, sh->self_mode, sh->opp_sum, seed_len, sh->q_sp);
                     uint32_t n_hits = cli_s2_join_tiled_buf(ctx, l_ry_off, l_pk32, l_ag_head32, l_ag_next32,
-                                                            &l_hits_a, &l_hits_b, &l_hits_cap);
+                                                            &l_hits_a, &l_hits_b, &l_hits_cap, tmax_lim1);
                     if (n_hits == 0u) continue;
+                    if (__builtin_expect(sh->self_mode != 0, 0)) {
+                        n_hits = cli_filter_self_packed_hits(l_hits_a, n_hits, p2_base,
+                                                             sh->self_mode, sh->opp_sum, seed_len, sh->q_sp);
+                        if (n_hits == 0u) continue;
+                    }
                     CliPackedHit *sorted = cli_radix_sort_hits(l_hits_a, l_hits_b, n_hits, ((te - p2_base) << 4) | 15u);
                     for (uint32_t h = 0; h < n_hits; h++) {
                         uint32_t _p1 = sorted[h].pos1;
@@ -2666,7 +3004,7 @@ static void *cli_csr_mt_worker(void *arg) {
                         mt_hitvec_push(&my_out[_ow], _p1, _p2, ord_lo++);
                     }
                 }
-            } else {
+            } else if (sh->self_mode == 0) {
                 uint64_t w = 0;
                 uint32_t run = 0;
                 uint32_t i = (c_beg >= seed_len - 1u) ? (c_beg - (seed_len - 1u)) : 0u;
@@ -2818,6 +3156,165 @@ static void *cli_csr_mt_worker(void *arg) {
                     }
                 }
 #undef MT_CSR_EMIT
+            } else {
+                const int      self_mode = sh->self_mode;
+                const uint64_t opp_sum   = sh->opp_sum;
+                const seqpartition *q_sp = sh->q_sp;
+                uint32_t part_ix = 0;
+                uint64_t w = 0;
+                uint32_t run = 0;
+                uint32_t i = (c_beg >= seed_len - 1u) ? (c_beg - (seed_len - 1u)) : 0u;
+                for (; i < c_beg; i++) {
+                    int8_t b = u2b[q_v[i]];
+                    if (b < 0) { run = 0; w = 0; }
+                    else       { w = (w << 2) | (uint64_t)(uint8_t)b; run++; }
+                }
+
+#define MT_CSR_EMIT_SELF(ry_val, qag_val, pos2_val) \
+    do { \
+        uint32_t _ry_sh = (uint32_t)(ry_val) << ag_bits; \
+        uint32_t _qag   = (uint32_t)(qag_val); \
+        uint32_t _p2    = (uint32_t)(pos2_val); \
+        uint32_t _lim1  = cli_self_lim1(_p2, self_mode, opp_sum, seed_len, q_sp, &part_ix); \
+        uint32_t _k0    = _ry_sh | _qag; \
+        if ((bm[_k0 >> 6] >> (_k0 & 63u)) & 1ULL) { \
+            uint32_t _g = cli_csr_gid(bm, rnk, _k0); \
+            uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+            uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1); \
+            for (uint32_t _x = _s; _x < _e; _x++) { \
+                uint32_t _p1 = parr[_x]; \
+                uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
+                uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                mt_hitvec_push(&my_out[_ow], _p1, _p2, ord_lo++); \
+            } \
+        } \
+        if (with_trans == 1u) { \
+            for (uint32_t _r = 0; _r < ag_bits; _r++) { \
+                uint32_t _kt = _ry_sh | (_qag ^ (uint32_t)r2b[_r]); \
+                if ((bm[_kt >> 6] >> (_kt & 63u)) & 1ULL) { \
+                    uint32_t _g = cli_csr_gid(bm, rnk, _kt); \
+                    uint32_t _b = coff[_g], _e = coff[_g + 1u]; \
+                    uint32_t _s = cli_csr_first_lt(parr, _b, _e, _lim1); \
+                    for (uint32_t _x = _s; _x < _e; _x++) { \
+                        uint32_t _p1 = parr[_x]; \
+                        uint32_t _hd = ((uint32_t)((int32_t)_p1 - (int32_t)_p2)) & CLI_DIAG_HASH_MASK; \
+                        uint32_t _ow = ((_hd >> 3) * nth) >> 13; \
+                        mt_hitvec_push(&my_out[_ow], _p1, _p2, ord_lo++); \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
+#if defined(__AVX512BW__) && defined(__AVX512VBMI__)
+                const __m512i v_u2b0 = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
+                const __m512i v_u2b1 = _mm512_load_si512((const void *)(ctx->u2b_128 + 64));
+                uint8_t bbuf[64] __attribute__((aligned(64)));
+#if defined(__AVX512BITALG__)
+                const __m512i v_bit0   = _mm512_set1_epi8(1);
+                const __m512i v_bit1   = _mm512_set1_epi8(2);
+                const __m512i v_ctl_ry = _mm512_load_si512((const void *)ctx->ctl_ry);
+                const __m512i v_ctl_ag = _mm512_load_si512((const void *)ctx->ctl_ag);
+                const uint64_t rym4    = ctx->ry_mask4;
+                const uint64_t agm4    = ctx->ag_mask4;
+                static const uint64_t sh_init[8] __attribute__((aligned(64))) = { 0,0, 1,1, 2,2, 3,3 };
+                const __m512i v_sh0 = _mm512_load_si512((const void *)sh_init);
+                const __m512i v_sh4 = _mm512_set1_epi64(4);
+                uint64_t ry_prev = 0, ag_prev = 0;
+                uint32_t bitalg_ready = 0;
+#endif
+                for (; i + 64u <= c_end; i += 64u) {
+                    __m512i v_in  = _mm512_loadu_si512((const void *)(q_v + i));
+                    __m512i v_b2  = _mm512_permutex2var_epi8(v_u2b0, v_in, v_u2b1);
+                    __mmask64 bad = _mm512_movepi8_mask(_mm512_or_si512(v_b2, v_in));
+                    if (bad == 0xFFFFFFFFFFFFFFFFULL) {
+                        run = 0; w = 0;
+#if defined(__AVX512BITALG__)
+                        ry_prev = 0; ag_prev = 0; bitalg_ready = 0;
+#endif
+                        continue;
+                    }
+#if defined(__AVX512BITALG__)
+                    uint64_t ry_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit0);
+                    uint64_t ag_cur = (uint64_t)_mm512_test_epi8_mask(v_b2, v_bit1);
+                    if (bad == 0ULL && run >= seed_len - 1u && bitalg_ready) {
+                        uint64_t ry_lo = (ry_prev >> 32) | (ry_cur << 32);
+                        uint64_t ag_lo = (ag_prev >> 32) | (ag_cur << 32);
+                        __m512i v_ry_lo = _mm512_set1_epi64((long long)ry_lo);
+                        __m512i v_ag_lo = _mm512_set1_epi64((long long)ag_lo);
+                        __m512i v_sh = v_sh0;
+                        for (uint32_t k = 0; k < 32u; k += 4u) {
+                            uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_lo, v_sh), v_ctl_ry) & rym4;
+                            uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_lo, v_sh), v_ctl_ag) & agm4;
+                            v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                            MT_CSR_EMIT_SELF(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                            MT_CSR_EMIT_SELF((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                            MT_CSR_EMIT_SELF((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                            MT_CSR_EMIT_SELF(r4 >> 48,             a4 >> 48,             i + k + 4u);
+                        }
+                        __m512i v_ry_hi = _mm512_set1_epi64((long long)ry_cur);
+                        __m512i v_ag_hi = _mm512_set1_epi64((long long)ag_cur);
+                        v_sh = v_sh0;
+                        for (uint32_t k = 32u; k < 64u; k += 4u) {
+                            uint64_t r4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ry_hi, v_sh), v_ctl_ry) & rym4;
+                            uint64_t a4 = (uint64_t)_mm512_bitshuffle_epi64_mask(_mm512_srlv_epi64(v_ag_hi, v_sh), v_ctl_ag) & agm4;
+                            v_sh = _mm512_add_epi64(v_sh, v_sh4);
+                            MT_CSR_EMIT_SELF(r4 & 0xFFFFu,         a4 & 0xFFFFu,         i + k + 1u);
+                            MT_CSR_EMIT_SELF((r4 >> 16) & 0xFFFFu, (a4 >> 16) & 0xFFFFu, i + k + 2u);
+                            MT_CSR_EMIT_SELF((r4 >> 32) & 0xFFFFu, (a4 >> 32) & 0xFFFFu, i + k + 3u);
+                            MT_CSR_EMIT_SELF(r4 >> 48,             a4 >> 48,             i + k + 4u);
+                        }
+                        _mm512_store_si512((void *)bbuf, v_b2);
+                        for (uint32_t k = 64u - (seed_len - 1u); k < 64u; k++) w = (w << 2) | (uint64_t)bbuf[k];
+                        run += 64u;
+                        ry_prev = ry_cur;
+                        ag_prev = ag_cur;
+                        bitalg_ready = 1u;
+                        continue;
+                    }
+#endif
+                    _mm512_store_si512((void *)bbuf, v_b2);
+                    if (bad == 0ULL) {
+                        uint32_t k = 0;
+                        if (run < seed_len - 1u) {
+                            uint32_t need = (seed_len - 1u) - run;
+                            for (; k < need; k++) w = (w << 2) | (uint64_t)bbuf[k];
+                        }
+                        for (; k < 64u; k++) {
+                            w = (w << 2) | (uint64_t)bbuf[k];
+                            MT_CSR_EMIT_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                        }
+                        run += 64u;
+                    } else {
+                        uint64_t bm_bad = (uint64_t)bad;
+                        for (uint32_t k = 0; k < 64u; k++) {
+                            if ((bm_bad >> k) & 1ULL) {
+                                run = 0; w = 0;
+                                k += (uint32_t)__builtin_ctzll(~(bm_bad >> k)) - 1u;
+                            } else {
+                                w = (w << 2) | (uint64_t)bbuf[k];
+                                run++;
+                                if (run >= seed_len) MT_CSR_EMIT_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + k + 1u);
+                            }
+                        }
+                    }
+#if defined(__AVX512BITALG__)
+                    ry_prev = ry_cur;
+                    ag_prev = ag_cur;
+                    bitalg_ready = 1u;
+#endif
+                }
+#endif
+                for (; i < c_end; i++) {
+                    int8_t b = u2b[q_v[i]];
+                    if (b < 0) { run = 0; w = 0; continue; }
+                    w = (w << 2) | (uint64_t)(uint8_t)b;
+                    run++;
+                    if (run >= seed_len) {
+                        MT_CSR_EMIT_SELF(_pext_u64(w, mask_ry), _pext_u64(w, mask_ag), i + 1u);
+                    }
+                }
+#undef MT_CSR_EMIT_SELF
             }
         }
 
@@ -2953,7 +3450,10 @@ static void cli_search_mt(
     const u8 *q_v, const u8 *q_cls, uint32_t q_len,
     hitprocinfo *hp,
     int nth,
-    int use_tiled
+    int use_tiled,
+    int self_mode,
+    uint64_t opp_sum,
+    const seqpartition *q_sp
 ) {
     cli_reset_diag_hash(ctx);
 
@@ -2973,6 +3473,9 @@ static void cli_search_mt(
     sh->hp        = hp;
     sh->nth       = nth;
     sh->use_tiled = use_tiled;
+    sh->self_mode = self_mode;
+    sh->opp_sum   = opp_sum;
+    sh->q_sp      = q_sp;
     pthread_barrier_init(&sh->bar, NULL, (unsigned)nth);
 
     MtCsrWorkerArg wargs[CLI_MAX_THREADS];
@@ -3010,7 +3513,8 @@ static __attribute__((noinline)) uint32_t cli_s2_join_tiled_buf(
     uint32_t * restrict ag_next32,
     CliPackedHit **p_hits_a,
     CliPackedHit **p_hits_b,
-    uint32_t *p_hits_cap
+    uint32_t *p_hits_cap,
+    uint32_t tile_max_lim1
 ) {
     const uint32_t   ry_buckets  = ctx->ry_buckets;
     const uint32_t   ag_bits     = ctx->ag_bits;
@@ -3036,9 +3540,12 @@ static __attribute__((noinline)) uint32_t cli_s2_join_tiled_buf(
     for (uint32_t ry = 0; ry < ry_buckets; ry++) {
         uint32_t tbeg = ry_off[ry],   tend = ry_off[ry + 1u];
         uint32_t qbeg = q_ry_off[ry], qend = q_ry_off[ry + 1u];
+        if (tbeg == tend || qbeg == qend) continue;
+        if (__builtin_expect(tile_max_lim1 != UINT32_MAX, 0)) {
+            tbeg = cli_csr_first_lt(pos_arr, tbeg, tend, tile_max_lim1);
+            if (tbeg == tend) continue;
+        }
         uint32_t tn = tend - tbeg;
-        uint32_t qn = qend - qbeg;
-        if (tn == 0u || qn == 0u) continue;
 
 #if defined(__AVX512BW__)
 #define CLI_MATCH32(vt_reg, vq_reg, m_out) \
@@ -3264,7 +3771,7 @@ static void cli_probe_direct_seed(
     FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
     const u8 *q_v, const u8 *q_cls, uint32_t q_len,
-    uint64_t w, uint32_t pos2,
+    uint64_t w, uint32_t pos2, uint32_t lim1,
     hitprocinfo *hp
 ) {
     uint32_t ry  = (uint32_t)_pext_u64(w, ctx->mask_ry);
@@ -3272,9 +3779,13 @@ static void cli_probe_direct_seed(
     uint32_t end = ctx->ry_off[ry + 1u];
     if (beg == end) return;
 
-    uint16_t qag  = (uint16_t)_pext_u64(w, ctx->mask_ag);
     const uint16_t *ag_arr  = ctx->ag_arr;
     const uint32_t *pos_arr = ctx->pos_arr;
+    if (__builtin_expect(lim1 != UINT32_MAX, 0)) {
+        beg = cli_csr_first_lt(pos_arr, beg, end, lim1);
+        if (beg == end) return;
+    }
+    uint16_t qag  = (uint16_t)_pext_u64(w, ctx->mask_ag);
     uint32_t n_hits = 0;
     CliRawHit *hits = ctx->hit_buf;
     uint32_t j = beg;
@@ -3413,15 +3924,22 @@ static void cli_search_direct(
     FastCliEngine *ctx,
     const u8 *t_v, const u8 *t_cls, uint32_t t_len,
     const u8 *q_v, const u8 *q_cls, uint32_t q_len,
-    hitprocinfo *hp
+    hitprocinfo *hp,
+    int self_mode,
+    uint64_t opp_sum,
+    const seqpartition *q_sp
 ) {
     const uint32_t seed_len = ctx->seed_len;
     if (q_len < seed_len) return;
     cli_reset_diag_hash(ctx);
 
+    uint32_t part_ix = 0;
     uint64_t w = 0;
     uint32_t run = 0;
     uint32_t i = 0;
+
+#define CLI_DIRECT_LIM1(p2_val) \
+    ((self_mode == 0) ? UINT32_MAX : cli_self_lim1((p2_val), self_mode, opp_sum, seed_len, q_sp, &part_ix))
 
 #if defined(__AVX512BW__) && defined(__AVX512VBMI__)
     const __m512i v_u2b0  = _mm512_load_si512((const void *)(ctx->u2b_128 +  0));
@@ -3444,8 +3962,9 @@ static void cli_search_direct(
                 for (; k < need; k++) w = (w << 2) | (uint64_t)bbuf[k];
             }
             for (; k < 64u; k++) {
+                uint32_t p2 = i + k + 1u;
                 w = (w << 2) | (uint64_t)bbuf[k];
-                cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, hp);
+                cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, p2, CLI_DIRECT_LIM1(p2), hp);
             }
             run += 64u;
         } else {
@@ -3458,7 +3977,8 @@ static void cli_search_direct(
                     w = (w << 2) | (uint64_t)bbuf[k];
                     run++;
                     if (run >= seed_len) {
-                        cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + k + 1u, hp);
+                        uint32_t p2 = i + k + 1u;
+                        cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, p2, CLI_DIRECT_LIM1(p2), hp);
                     }
                 }
             }
@@ -3473,19 +3993,33 @@ static void cli_search_direct(
         w = (w << 2) | (uint64_t)(uint8_t)b;
         run++;
         if (run >= seed_len) {
-            cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, i + 1u, hp);
+            uint32_t p2 = i + 1u;
+            cli_probe_direct_seed(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, w, p2, CLI_DIRECT_LIM1(p2), hp);
         }
     }
+#undef CLI_DIRECT_LIM1
 }
 
 static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *p, void *hitProcInfo) {
-    (void)p;
     FastCliEngine *ctx = &g_cli;
     if (!ctx->active || ctx->n_t_seeds == 0u) return;
 
     uint32_t t_len = target->len;
     uint32_t q_len = query->len;
     if (t_len < ctx->seed_len || q_len < ctx->seed_len) return;
+
+    int self_mode = 0;
+    uint64_t opp_sum = 0;
+    if (p->selfCompare) {
+        if (target->revCompFlags == query->revCompFlags) {
+            self_mode = 1;
+        } else if (query->partition.p == NULL) {
+            self_mode = 2;
+            opp_sum   = (uint64_t)(q_len - 1u) + 2ULL * (uint64_t)ctx->seed_len;
+        } else {
+            self_mode = 3;
+        }
+    }
 
     // If query is partitioned ([multiple]) and target was not, NUL separator in query needs NUL class
     if (query->partition.p != NULL && ctx->mcls_q[0] >= 8u && ctx->xdrop16_safe) {
@@ -3509,9 +4043,13 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
         if ((uint32_t)want_nth > (q_len - ctx->seed_len + 1u) / 16384u)
             want_nth = (int)((q_len - ctx->seed_len + 1u) / 16384u);
         if (want_nth > 1 && q_len >= 65536u && t_cls != NULL) {
-            cli_search_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp, want_nth, 0);
-        } else {
+            cli_search_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                          want_nth, 0, self_mode, opp_sum, &query->partition);
+        } else if (self_mode == 0) {
             cli_search_csr_st(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp);
+        } else {
+            cli_search_csr_st_self(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                                   self_mode, opp_sum, &query->partition);
         }
         return;
     }
@@ -3523,7 +4061,8 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
         if ((uint32_t)want_nth > (q_len - ctx->seed_len + 1u) / 16384u)
             want_nth = (int)((q_len - ctx->seed_len + 1u) / 16384u);
         if (want_nth > 1 && q_len >= 65536u && t_cls != NULL) {
-            cli_search_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp, want_nth, 1);
+            cli_search_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                          want_nth, 1, self_mode, opp_sum, &query->partition);
             return;
         }
 
@@ -3552,10 +4091,17 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
             cli_scatter_pk32(ctx->q_tmp_pack, n_q, ctx->ry_buckets, ctx->ag_bits,
                              ctx->q_ry_off, ctx->q_ry_cur, ctx->q_pk32);
 
+            uint32_t tmax_lim1 = cli_tile_max_lim1(tile_beg, tile_end, self_mode, opp_sum, ctx->seed_len, &query->partition);
             uint32_t n_hits = cli_s2_join_tiled_buf(ctx, ctx->q_ry_off, ctx->q_pk32,
                                                     ctx->ag_head32, ctx->ag_next32,
-                                                    &ctx->hits_a, &ctx->hits_b, &ctx->hits_cap);
+                                                    &ctx->hits_a, &ctx->hits_b, &ctx->hits_cap, tmax_lim1);
             if (n_hits == 0u) continue;
+
+            if (__builtin_expect(self_mode != 0, 0)) {
+                n_hits = cli_filter_self_packed_hits(ctx->hits_a, n_hits, pos2_base,
+                                                     self_mode, opp_sum, ctx->seed_len, &query->partition);
+                if (n_hits == 0u) continue;
+            }
 
             uint32_t max_key = ((tile_end - pos2_base) << 4) | 15u;
             CliPackedHit *sorted = cli_radix_sort_hits(ctx->hits_a, ctx->hits_b, n_hits, max_key);
@@ -3588,7 +4134,8 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
     }
 
     // 3. Direct search for small windows (< 4096 target seeds or < 2048 bp query)
-    cli_search_direct(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp);
+    cli_search_direct(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
+                      self_mode, opp_sum, &query->partition);
 }
 
 void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hitProcInfo) {

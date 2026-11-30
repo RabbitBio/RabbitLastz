@@ -20,7 +20,7 @@
 #include "fast_engine.h"
 #include "fasta_io.h"
 
-#define ALNFILL_FAST_VERSION "rabbitlastz-fill 1.0.0"
+#define ALNFILL_FAST_VERSION "rabbitlastz-fill 1.1.0"
 
 static double now_sec(void) {
     struct timespec ts;
