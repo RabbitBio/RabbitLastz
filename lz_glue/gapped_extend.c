@@ -3640,11 +3640,18 @@ typedef struct {
 static _Thread_local SoaDp16Buf tls_soa16 = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
 static _Thread_local SoaDp32Buf tls_soa32 = { NULL, NULL, NULL, NULL, 0 };
 static _Thread_local const scoreset* tls_sub32_scoring = NULL;
+static _Thread_local score tls_sub32_sig[6] = { 0 };
 static _Thread_local int tls_sub32_ok = 0;
 static _Thread_local int16_t tls_sub32[256][32] __attribute__((aligned(64)));
 
 static void ensure_sub32_lut(const scoreset* sc) {
-	if (__builtin_expect(tls_sub32_scoring == sc, 1)) return;
+	if (__builtin_expect(tls_sub32_scoring == sc &&
+	                     tls_sub32_sig[0] == sc->sub['A']['A'] &&
+	                     tls_sub32_sig[1] == sc->sub['A']['C'] &&
+	                     tls_sub32_sig[2] == sc->sub['C']['G'] &&
+	                     tls_sub32_sig[3] == sc->sub['G']['T'] &&
+	                     tls_sub32_sig[4] == sc->sub['A']['N'] &&
+	                     tls_sub32_sig[5] == sc->sub[0][0], 1)) return;
 	int ok = (sc->rowsAreDna && sc->colsAreDna) ? 1 : 0;
 	for (int ch = 0; ch < 256; ch++) {
 		const score* row = sc->sub[ch];
@@ -3664,8 +3671,14 @@ static void ensure_sub32_lut(const scoreset* sc) {
 		}
 		for (int k = 27; k < 32; k++) tls_sub32[ch][k] = tls_sub32[ch][0];
 	}
-	tls_sub32_ok = ok;
+	tls_sub32_ok      = ok;
 	tls_sub32_scoring = sc;
+	tls_sub32_sig[0]  = sc->sub['A']['A'];
+	tls_sub32_sig[1]  = sc->sub['A']['C'];
+	tls_sub32_sig[2]  = sc->sub['C']['G'];
+	tls_sub32_sig[3]  = sc->sub['G']['T'];
+	tls_sub32_sig[4]  = sc->sub['A']['N'];
+	tls_sub32_sig[5]  = sc->sub[0][0];
 }
 
 static inline void* soa16_alloc64(size_t bytes) {
@@ -4101,6 +4114,12 @@ static score ydrop_one_sided_align
 	unspos*		_end1,
 	unspos*		_end2)
 	{
+	if ((N <= 0) || (M <= 0))
+		{ *(_end1) = *(_end2) = 0; return 0; }
+
+#if !defined(__AVX512BW__) && !defined(__AVX2__)
+	return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
+#else
 	tback*		tb;
 	u8*			tbp;
 	int			tbLen;
@@ -4128,13 +4147,6 @@ static score ydrop_one_sided_align
 	aliseg*		rightSeg,   *leftSeg;
 	u8			link = 0;
 	u8			op, prevOp;
-
-	if ((N <= 0) || (M <= 0))
-		{ *(_end1) = *(_end2) = 0; return 0; }
-
-#if !defined(__AVX512BW__) && !defined(__AVX2__)
-	return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
-#else
 	ensure_sub32_lut(io->scoring);
 	allSub = io->scoring->sub;
 	gapE   = io->scoring->gapExtend;
@@ -4142,8 +4154,9 @@ static score ydrop_one_sided_align
 	yDrop  = io->yDrop;
 
 	if (__builtin_expect(!(tls_sub32_ok && trimToPeak &&
-	                       gapE >= 0 && gapE <= 300 &&
-	                       gapOE >= 0 && gapOE <= 10000 &&
+	                       io->scoring->gapOpen >= 0 &&
+	                       gapE > 0 && gapE <= 300 &&
+	                       gapOE >= gapE && gapOE <= 10000 &&
 	                       yDrop >= 0 && yDrop <= 14000), 0)) {
 		return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
 	}

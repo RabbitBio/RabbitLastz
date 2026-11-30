@@ -20,7 +20,7 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
 alignel *fast_lastz_cli_gapped_extend_mt(
     seq *seq1, u8 *rev1, seq *seq2, u8 *rev2,
     int inhibitTrivial, scoreset *scoring, segtable *anchors,
-    tback *tb_main, int allBounds, score yDrop, int trimToPeak,
+    tback *tb_main, u32 tb_bytes, int allBounds, score yDrop, int trimToPeak,
     sthresh scoreThresh, u64 maxPairedBases, int overlyPairedWarn, int overlyPairedKeep);
 void fast_lastz_cli_cleanup(void);
 

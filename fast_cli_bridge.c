@@ -421,7 +421,18 @@ FILE *fast_lastz_open_seq_stream(const char *filename) {
 // 2. Deterministic Parallel [multiple] Target Partition Gapped Extend
 // ============================================================================
 
-static _Thread_local tback *tls_ge_tb = NULL;
+static _Thread_local tback *tls_ge_tb       = NULL;
+static _Thread_local u32    tls_ge_tb_bytes = 0;
+
+static inline tback *ensure_tls_ge_tb(u32 tb_bytes) {
+    if (tb_bytes == 0u) tb_bytes = 80u * 1024u * 1024u;
+    if (!tls_ge_tb || tls_ge_tb_bytes != tb_bytes) {
+        if (tls_ge_tb) free_traceback(tls_ge_tb);
+        tls_ge_tb       = new_traceback(tb_bytes);
+        tls_ge_tb_bytes = tb_bytes;
+    }
+    return tls_ge_tb;
+}
 
 typedef struct {
     u32 start_ix;
@@ -436,7 +447,7 @@ typedef struct {
     int              inhibitTrivial;
     scoreset        *scoring;
     const segtable  *anchors;
-    u32              tb_size;
+    u32              tb_bytes;
     int              allBounds;
     score            yDrop;
     int              trimToPeak;
@@ -449,10 +460,7 @@ typedef struct {
 
 static void *ge_mt_worker(void *arg) {
     GeMtPool *pool = (GeMtPool *)arg;
-    if (!tls_ge_tb || tls_ge_tb->size < pool->tb_size) {
-        if (tls_ge_tb) free_traceback(tls_ge_tb);
-        tls_ge_tb = new_traceback(pool->tb_size);
-    }
+    tback *my_tb = ensure_tls_ge_tb(pool->tb_bytes);
 
     segtable *sub_st = new_segment_table(256, 0);
     for (;;) {
@@ -474,7 +482,7 @@ static void *ge_mt_worker(void *arg) {
             pool->inhibitTrivial,
             pool->scoring,
             sub_st,
-            tls_ge_tb,
+            my_tb,
             pool->allBounds,
             pool->yDrop,
             pool->trimToPeak,
@@ -514,14 +522,15 @@ static int has_any_identical_partition(seq *seq1, seq *seq2) {
 alignel *fast_lastz_cli_gapped_extend_mt(
     seq *seq1, u8 *rev1, seq *seq2, u8 *rev2,
     int inhibitTrivial, scoreset *scoring, segtable *anchors,
-    tback *tb_main, int allBounds, score yDrop, int trimToPeak,
+    tback *tb_main, u32 tb_bytes, int allBounds, score yDrop, int trimToPeak,
     sthresh scoreThresh, u64 maxPairedBases, int overlyPairedWarn, int overlyPairedKeep
 ) {
     double _tg0 = cli_prof_enabled() ? cli_now_sec() : 0.0;
     if (g_cli_prof_on && anchors != NULL) atomic_fetch_add_explicit(&g_prof_anc, (uint64_t)anchors->len, memory_order_relaxed);
     if (anchors == NULL || anchors->len == 0) {
+        tback *use_tb0 = tb_main ? tb_main : ensure_tls_ge_tb(tb_bytes);
         alignel *r0 = gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
-                                    tb_main, allBounds, yDrop, trimToPeak, scoreThresh,
+                                    use_tb0, allBounds, yDrop, trimToPeak, scoreThresh,
                                     maxPairedBases, overlyPairedWarn, overlyPairedKeep);
         if (g_cli_prof_on) cli_prof_record_gap(cli_now_sec() - _tg0);
         return r0;
@@ -534,11 +543,7 @@ alignel *fast_lastz_cli_gapped_extend_mt(
         gapped_extend_verbosity != 0 || gapped_extend_dbgAnchorsProgress != 0 ||
         gapped_extend_dbgAllowBatches || has_any_identical_partition(seq1, seq2))
     {
-        tback *use_tb = tb_main;
-        if (use_tb == NULL) {
-            if (!tls_ge_tb) tls_ge_tb = new_traceback(80u * 1024u * 1024u);
-            use_tb = tls_ge_tb;
-        }
+        tback *use_tb = tb_main ? tb_main : ensure_tls_ge_tb(tb_bytes);
         alignel *r1 = gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
                                     use_tb, allBounds, yDrop, trimToPeak, scoreThresh,
                                     maxPairedBases, overlyPairedWarn, overlyPairedKeep);
@@ -575,7 +580,7 @@ alignel *fast_lastz_cli_gapped_extend_mt(
 
     if (n_slices <= 1u) {
         free(slices);
-        tback *use_tb = tb_main ? tb_main : (tls_ge_tb ? tls_ge_tb : (tls_ge_tb = new_traceback(80u * 1024u * 1024u)));
+        tback *use_tb = tb_main ? tb_main : ensure_tls_ge_tb(tb_bytes);
         alignel *r2 = gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
                                     use_tb, allBounds, yDrop, trimToPeak, scoreThresh,
                                     maxPairedBases, overlyPairedWarn, overlyPairedKeep);
@@ -586,7 +591,6 @@ alignel *fast_lastz_cli_gapped_extend_mt(
     alignel **part_out = (alignel **)calloc(n_slices, sizeof(alignel *));
     if (!part_out) { perror("calloc part_out"); exit(1); }
 
-    u32 want_tb = tb_main ? tb_main->size : (80u * 1024u * 1024u);
     GeMtPool pool;
     pool.seq1           = seq1;
     pool.rev1           = rev1;
@@ -595,7 +599,7 @@ alignel *fast_lastz_cli_gapped_extend_mt(
     pool.inhibitTrivial = inhibitTrivial;
     pool.scoring        = scoring;
     pool.anchors        = anchors;
-    pool.tb_size        = want_tb;
+    pool.tb_bytes       = tb_bytes;
     pool.allBounds      = allBounds;
     pool.yDrop          = yDrop;
     pool.trimToPeak     = trimToPeak;
@@ -650,7 +654,7 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
     (void)target; (void)query; (void)p; (void)hitProcInfo;
 }
 void fast_lastz_cli_cleanup(void) {
-    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; }
+    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
 }
 
 #else
@@ -4147,7 +4151,7 @@ void fast_lastz_cli_search_strand(seq *target, seq *query, control *p, void *hit
 void fast_lastz_cli_cleanup(void) {
     cli_prof_report_dtor();
     FastCliEngine *ctx = &g_cli;
-    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; }
+    if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
     free(ctx->t_cls);       ctx->t_cls = NULL;       ctx->t_cls_cap = 0;
     free(ctx->q_cls);       ctx->q_cls = NULL;       ctx->q_cls_cap = 0;
     free(ctx->csr_bm);      ctx->csr_bm = NULL;      ctx->csr_bm_cap = 0;

@@ -3322,6 +3322,7 @@ typedef struct
 	int			inhibitTrivial;
 	scoreset*	scoring;
 	segtable*	anchors;
+	u32			tracebackMem;
 	int			allBounds;
 	score		yDrop;
 	int			trimToPeak;
@@ -3335,7 +3336,7 @@ static void* parallel_strand_ge_worker (void* _arg)
 	a->outAlignList = fast_lastz_cli_gapped_extend_mt
 	                    (a->target, a->targetRev, a->query, a->queryRev,
 	                     a->inhibitTrivial, a->scoring, a->anchors, NULL,
-	                     a->allBounds, a->yDrop, a->trimToPeak,
+	                     a->tracebackMem, a->allBounds, a->yDrop, a->trimToPeak,
 	                     a->gappedThreshold, 0, false, false);
 	return NULL;
 	}
@@ -3440,6 +3441,7 @@ static int run_parallel_both_strands
 		ge_plus.inhibitTrivial  = currParams->inhibitTrivial;
 		ge_plus.scoring         = currParams->scoring;
 		ge_plus.anchors         = anchors_plus;
+		ge_plus.tracebackMem    = currParams->tracebackMem;
 		ge_plus.allBounds       = currParams->gappedAllBounds;
 		ge_plus.yDrop           = currParams->yDrop;
 		ge_plus.trimToPeak      = (currParams->yDropUntrimmed == false);
@@ -3482,7 +3484,8 @@ static int run_parallel_both_strands
 		alignList_minus = fast_lastz_cli_gapped_extend_mt
 		                    (target, targetRev, query, queryRev_minus,
 		                     currParams->inhibitTrivial, currParams->scoring,
-		                     anchors, traceback, currParams->gappedAllBounds,
+		                     anchors, traceback, currParams->tracebackMem,
+		                     currParams->gappedAllBounds,
 		                     currParams->yDrop, (currParams->yDropUntrimmed == false),
 		                     currParams->gappedThreshold, 0, false, false);
 		}
@@ -3675,6 +3678,7 @@ void finish_one_strand
 		                           currParams->inhibitTrivial,
 		                           currParams->scoring,
 		                           anchors, traceback,
+		                           currParams->tracebackMem,
 		                           currParams->gappedAllBounds,
 		                           currParams->yDrop,
 		                           (currParams->yDropUntrimmed == false),

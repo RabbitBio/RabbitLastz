@@ -2,7 +2,7 @@
 
 **Bit-Exact Acceleration of LASTZ on Multicore CPUs**
 
-[![Release: v1.1](https://img.shields.io/badge/Release-v1.1-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1)
+[![Release: v1.1.1](https://img.shields.io/badge/Release-v1.1.1-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)**

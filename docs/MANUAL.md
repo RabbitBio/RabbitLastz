@@ -1,6 +1,6 @@
 # RabbitLastz User Manual
 
-**Version:** 1.1 (compatible with upstream `lastz 1.04.60`)  
+**Version:** 1.1.1 (compatible with upstream `lastz 1.04.60`)  
 **Repository:** https://github.com/RabbitBio/RabbitLastz  
 **中文文档:** [docs/MANUAL_ZH.md](MANUAL_ZH.md)
 
@@ -209,7 +209,7 @@ Select via `--format=<fmt>` and write to `stdout` or `--output=<file>`:
 
 RabbitLastz checks all active parameters before alignment:
 - **Accelerated Fast Path:** Pairwise and `--self` self-alignments (single-contig or `[multiple]`, gapped or `--nogapped`, mirrored or `--nomirror`) using any single spaced/exact/transition seed of length `2..31` with `<= 15` `RY` bits and `<= 15` `AG` bits (covers `12of19`, `14of22`, `111111011111`, and standard custom seeds), DNA alphabet (`HOXD70`, `--match`, custom DNA score files with `xDrop <= 15000`), and standard score thresholds.
-- **Seamless Automatic Fallback:** Specialized modes (`--band` diagonal-band self mode, `--infer`, `--targetcapsule`, `--segments`, `--twins`, `--trans=2`, `--noytrim`, `--noxtrim`, `--word`/`--masking`, `--hspthresh=top:...`, `--qdna`, or extreme penalty matrices outside 16-bit rebasing bounds) automatically dispatch to the embedded upstream `lastz 1.04.60` engine or exact 32-bit scalar DP (`ydrop_one_sided_align_scalar32`) **transparently with zero user intervention**.
+- **Seamless Automatic Fallback:** Specialized modes (`--band` diagonal-band self mode, `--infer`, `--targetcapsule`, `--segments`, `--twins`, `--trans=2`, `--noytrim`, `--noxtrim`, `--word`/`--masking`, `--hspthresh=top:...`, `--qdna`, negative gap-open or zero gap-extend penalties, or extreme penalty matrices outside 16-bit rebasing bounds) automatically dispatch to the embedded upstream `lastz 1.04.60` engine or exact 32-bit scalar DP (`ydrop_one_sided_align_scalar32`) **transparently with zero user intervention**.
 - **Sequence Coordinate Bound:** Multi-contig targets (`[multiple]`) and `rabbitlastz-fill` multi-contig genome arenas support multi-gigabase assemblies (`> 4 Gbp` total), while any **single individual contiguous chromosome/contig** must be `< 2.14 Gbp` (`2^31 - 11` bp, matching LASTZ's standard 31-bit coordinate index).
 
 ---
@@ -235,7 +235,7 @@ rabbitlastz-fill [options] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-v INT` | `0` | Verbosity level. |
 | `-w STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -w`. |
 | `-z STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -z`. |
-| `-V`, `--version` | — | Print version (`rabbitlastz-fill 1.1.0`) and exit. |
+| `-V`, `--version` | — | Print version (`rabbitlastz-fill 1.1.1`) and exit. |
 | `-h`, `--help` | — | Print usage help and exit. |
 
 ### 4.2 Input Interval Format (`alngap`) and Output `PAF:wfmash` Format
