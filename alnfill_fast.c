@@ -20,7 +20,7 @@
 #include "fast_engine.h"
 #include "fasta_io.h"
 
-#define ALNFILL_FAST_VERSION "1.2-m6-avx512-numa"
+#define ALNFILL_FAST_VERSION "rabbitlastz-fill 1.0.0"
 
 static double now_sec(void) {
     struct timespec ts;
@@ -495,12 +495,12 @@ static Interval *load_intervals(const char *path, const GenomeArena *tdict, cons
             {
                 uint32_t qsid = genome_lookup(qdict, (const char *)tok[0], tlen_s[0]);
                 if (qsid == UINT32_MAX) {
-                    fprintf(stderr, "[E::alnfill_fast] query sequence not found: %.*s\n", (int)tlen_s[0], tok[0]);
+                    fprintf(stderr, "[E::rabbitlastz-fill] query sequence not found: %.*s\n", (int)tlen_s[0], tok[0]);
                     exit(1);
                 }
                 uint32_t tsid = genome_lookup(tdict, (const char *)tok[3], tlen_s[3]);
                 if (tsid == UINT32_MAX) {
-                    fprintf(stderr, "[E::alnfill_fast] target sequence not found: %.*s\n", (int)tlen_s[3], tok[3]);
+                    fprintf(stderr, "[E::rabbitlastz-fill] target sequence not found: %.*s\n", (int)tlen_s[3], tok[3]);
                     exit(1);
                 }
                 int64_t qbol = 0, qeol = 0, tbol = 0, teol = 0;
@@ -512,7 +512,7 @@ static Interval *load_intervals(const char *path, const GenomeArena *tdict, cons
                 int64_t qlen = (int64_t)qdict->recs[qsid].len;
                 int64_t tlen = (int64_t)tdict->recs[tsid].len;
                 if (qbeg < qbol || qend + qeol > qlen || tbeg < tbol || tend + teol > tlen) {
-                    fprintf(stderr, "[W::alnfill_fast] skip invalid gap: %.*s[%lld]:%lld-%lld x %.*s[%lld]:%lld-%lld\n",
+                    fprintf(stderr, "[W::rabbitlastz-fill] skip invalid gap: %.*s[%lld]:%lld-%lld x %.*s[%lld]:%lld-%lld\n",
                             (int)tlen_s[0], tok[0], (long long)qlen, (long long)qbeg, (long long)qend,
                             (int)tlen_s[3], tok[3], (long long)tlen, (long long)tbeg, (long long)tend);
                 } else {
@@ -687,7 +687,7 @@ static void *copy_backbone_paf_thread(void *arg) {
 
     int in_fd = open(ba->paf_path, O_RDONLY);
     if (in_fd < 0) {
-        fprintf(stderr, "[E::alnfill_fast] failed to open backbone PAF %s: %s\n",
+        fprintf(stderr, "[E::rabbitlastz-fill] failed to open backbone PAF %s: %s\n",
                 ba->paf_path, strerror(errno));
         exit(1);
     }
@@ -754,7 +754,7 @@ static void *copy_backbone_paf_thread(void *arg) {
 
 static void print_usage(FILE *f) {
     fprintf(f,
-        "\nUsage: alnfill_fast [options] ref.fa[.gz] qry.fa[.gz] intervals.txt[.gz]\n"
+        "\nUsage: rabbitlastz-fill [options] ref.fa[.gz] qry.fa[.gz] intervals.txt[.gz]\n"
         "High-performance in-process SIMD + NUMA LASTZ gap-filling engine\n"
         "(100%% bit-for-bit exact PAF:wfmash equivalence to upstream alnfill + LASTZ)\n\n"
         "Options:\n"
@@ -819,7 +819,7 @@ int main(int argc, char **argv) {
     if (out_path && strcmp(out_path, "-") != 0) {
         out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (out_fd < 0) {
-            fprintf(stderr, "[E::alnfill_fast] cannot open output %s: %s\n", out_path, strerror(errno));
+            fprintf(stderr, "[E::rabbitlastz-fill] cannot open output %s: %s\n", out_path, strerror(errno));
             return 1;
         }
     }
@@ -861,11 +861,11 @@ int main(int argc, char **argv) {
 
     if (backbone_paf) {
         pthread_join(th_paf, NULL);
-        fprintf(stderr, "[M::alnfill_fast] merged backbone PAF %s (%.2f MB in %.2fs)\n",
+        fprintf(stderr, "[M::rabbitlastz-fill] merged backbone PAF %s (%.2f MB in %.2fs)\n",
                 backbone_paf, ba_paf.bytes_written / 1e6, ba_paf.elapsed);
     }
 
-    fprintf(stderr, "[M::alnfill_fast] loaded ref=%u seqs (%.2f MB, %.2fs), qry=%u seqs (%.2f MB, %.2fs) in %.2fs wall; intervals=%zu (%.2fs)\n",
+    fprintf(stderr, "[M::rabbitlastz-fill] loaded ref=%u seqs (%.2f MB, %.2fs), qry=%u seqs (%.2f MB, %.2fs) in %.2fs wall; intervals=%zu (%.2fs)\n",
             tdict->n_seqs, tdict->seq_len / 1e6, la_t.elapsed,
             qdict->n_seqs, qdict->seq_len / 1e6, la_q.elapsed,
             t_load_fa, n_intervals, t_load_iv);
@@ -979,7 +979,7 @@ int main(int argc, char **argv) {
 
     double t_total = now_sec() - t_start;
     fprintf(stderr,
-        "[M::alnfill_fast] threads=%d numa_nodes=%d (clone=%.2fs) align_wall=%.3fs total_wall=%.3fs | "
+        "[M::rabbitlastz-fill] threads=%d numa_nodes=%d (clone=%.2fs) align_wall=%.3fs total_wall=%.3fs | "
         "worker_sec min/avg/max=%.2f/%.2f/%.2fs | HSPs=%llu Aligns=%llu | PeakRSS=%.2f GB\n",
         effective_threads, n_active_nodes, t_numa, t_aln, t_total,
         min_w, sum_w / effective_threads, max_w,
@@ -987,7 +987,7 @@ int main(int argc, char **argv) {
     if (collect_timing) {
         double stot = sum_prep + sum_postab + sum_seed + sum_gap + sum_out + 1e-9;
         fprintf(stderr,
-            "[M::alnfill_fast] stage CPU-s: prep=%.2f(%.1f%%) postab=%.2f(%.1f%%) seed+xdrop=%.2f(%.1f%%) gapped=%.2f(%.1f%%) output=%.2f(%.1f%%)\n",
+            "[M::rabbitlastz-fill] stage CPU-s: prep=%.2f(%.1f%%) postab=%.2f(%.1f%%) seed+xdrop=%.2f(%.1f%%) gapped=%.2f(%.1f%%) output=%.2f(%.1f%%)\n",
             sum_prep, 100.0*sum_prep/stot, sum_postab, 100.0*sum_postab/stot,
             sum_seed, 100.0*sum_seed/stot, sum_gap, 100.0*sum_gap/stot,
             sum_out, 100.0*sum_out/stot);

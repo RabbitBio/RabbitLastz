@@ -1,4 +1,4 @@
-# Portable high-performance Makefile for fast_lastz / alnfill_fast
+# Portable high-performance Makefile for RabbitLastz (rabbitlastz / rabbitlastz-fill)
 # Auto-selects Intel icx -> clang -> gcc with multi-ISA support:
 #   make               (ISA=native: AVX-512BW/VBMI/BITALG/VNNI + BMI2 on supported CPUs)
 #   make ISA=avx2      (AVX2 + BMI2 + FMA, portable across x86-64 v3 CPUs)
@@ -119,7 +119,10 @@ GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
 CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
 LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
 
-all: bench_1core alnfill_fast fast_lastz
+PREFIX ?= /usr/local
+BINDIR ?= $(PREFIX)/bin
+
+all: rabbitlastz rabbitlastz-fill dropin bench_1core
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -127,14 +130,25 @@ all: bench_1core alnfill_fast fast_lastz
 bench_1core: bench_1core.o $(CORE_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-alnfill_fast: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz-fill: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-fast_lastz: fast_cli_bridge.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz: fast_cli_bridge.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
+
+dropin: rabbitlastz rabbitlastz-fill
+	mkdir -p dropin
+	ln -sfn ../rabbitlastz dropin/lastz
+	ln -sfn ../rabbitlastz-fill dropin/alnfill
+
+install: rabbitlastz rabbitlastz-fill
+	install -d "$(DESTDIR)$(BINDIR)"
+	install -m 0755 rabbitlastz rabbitlastz-fill "$(DESTDIR)$(BINDIR)/"
 
 clean:
 	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
-	      bench_1core alnfill_fast fast_lastz *.profraw *.profdata *.gcda *.gcno
+	      bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
+	      *.profraw *.profdata *.gcda *.gcno
+	rm -rf dropin
 
-.PHONY: all clean
+.PHONY: all dropin install clean

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end joint FastGA + alngap + alnfill_fast whole-genome alignment workflow
+# End-to-end joint FastGA + alngap + rabbitlastz-fill whole-genome alignment workflow
 # Produces unified PAF:wfmash output (backbone + sensitive LASTZ gap-fill),
 # with optional UCSC Chain/Net/MAF conversion.
 
@@ -13,22 +13,22 @@ WORKDIR=""
 KEEP_TMP=0
 MAF_OUT=""
 BIN_DIR="${FASTGA_BIN_DIR:-}"
-ALNFILL_BIN="${ALNFILL_BIN:-${FAST_LASTZ_DIR}/alnfill_fast}"
+ALNFILL_BIN="${ALNFILL_BIN:-${FAST_LASTZ_DIR}/rabbitlastz-fill}"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options] <target.fa[.gz]> <query.fa[.gz]> <out.paf>
 
-Joint FastGA + alngap + alnfill_fast whole-genome alignment pipeline:
-  1. FastGA high-identity syntenic backbone alignment -> backbone.paf
-  2. alngap inter-anchor gap extraction               -> intervals.txt
-  3. alnfill_fast in-process SIMD+NUMA LASTZ gap fill -> merged out.paf
-  4. (Optional -m) PAFtoPSL + UCSC Chain/Net/Syntenic -> out.maf
+Joint FastGA + alngap + rabbitlastz-fill whole-genome alignment pipeline:
+  1. FastGA high-identity syntenic backbone alignment      -> backbone.paf
+  2. alngap inter-anchor gap extraction                    -> intervals.txt
+  3. rabbitlastz-fill in-process SIMD+NUMA LASTZ gap fill  -> merged out.paf
+  4. (Optional -m) PAFtoPSL + UCSC Chain/Net/Syntenic      -> out.maf
 
 Options:
   -t INT     Number of CPU threads [${THREADS}]
   -b DIR     Directory containing FastGA, FAtoGDB, GIXmake, ALNtoPAF, alngap, PAFtoPSL
-  -a PATH    Path to alnfill_fast binary [${ALNFILL_BIN}]
+  -a PATH    Path to rabbitlastz-fill binary [${ALNFILL_BIN}]
   -w DIR     Working directory for temporary GDB/GIX/backbone files [mktemp]
   -m FILE    Also run PAFtoPSL + UCSC Chain/Net pipeline to produce syntenic MAF
   -k         Keep temporary working directory
@@ -82,8 +82,11 @@ FASTGA="$(find_tool FastGA)"
 ALNGAP="$(find_tool alngap)"
 export PATH="$(dirname "${FASTGA}"):${PATH}"
 
+if [[ ! -x "${ALNFILL_BIN}" && -x "${FAST_LASTZ_DIR}/alnfill_fast" ]]; then
+    ALNFILL_BIN="${FAST_LASTZ_DIR}/alnfill_fast"
+fi
 if [[ ! -x "${ALNFILL_BIN}" ]]; then
-    echo "[ERROR] alnfill_fast binary not found or not executable: ${ALNFILL_BIN}" >&2
+    echo "[ERROR] rabbitlastz-fill binary not found or not executable: ${ALNFILL_BIN}" >&2
     exit 1
 fi
 

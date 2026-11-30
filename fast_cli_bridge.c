@@ -52,7 +52,7 @@ static inline double cli_now_sec(void) {
 
 static inline int cli_prof_enabled(void) {
     if (__builtin_expect(!g_cli_prof_checked, 0)) {
-        const char *e = getenv("FAST_LASTZ_PROFILE");
+        const char *e = getenv("RABBITLASTZ_PROFILE"); if (!e) e = getenv("FAST_LASTZ_PROFILE");
         g_cli_prof_on = (e != NULL && e[0] == '1');
         if (g_cli_prof_on) g_prof_t0 = cli_now_sec();
         g_cli_prof_checked = 1;
@@ -77,7 +77,7 @@ static void cli_prof_report_dtor(void) {
     double g_rest = ((gc > 2u) ? g_prof_gap_arr[2] : 0.0) + ((gc > 3u) ? g_prof_gap_arr[3] : 0.0);
     double g_sum  = g0 + g1 + g_rest;
     fprintf(stderr,
-        "[M::fast_lastz_profile] wall=%.3fs | gz_open=%.3fs build_idx=%.3fs seed_xdrop=%.3fs gapped_sum=%.3fs(+=%.3fs,-=%.3fs) | anchors=%llu\n",
+        "[M::rabbitlastz_profile] wall=%.3fs | gz_open=%.3fs build_idx=%.3fs seed_xdrop=%.3fs gapped_sum=%.3fs(+=%.3fs,-=%.3fs) | anchors=%llu\n",
         tot, g_prof_open_s, g_prof_build_s, g_prof_seed_s,
         g_sum, g0, g1,
         (unsigned long long)atomic_load_explicit(&g_prof_anc, memory_order_relaxed));
@@ -117,7 +117,7 @@ static void *cli_alloc64(size_t bytes) {
 static FILE *buf_to_seekable_file(const uint8_t *data, size_t len) {
     int mfd = -1;
 #ifdef MFD_CLOEXEC
-    mfd = memfd_create("fast_lastz_gz", MFD_CLOEXEC);
+    mfd = memfd_create("rabbitlastz_gz", MFD_CLOEXEC);
 #endif
     if (mfd >= 0) {
         if (len > 0) {
@@ -160,7 +160,7 @@ static FILE *buf_to_seekable_file(const uint8_t *data, size_t len) {
 // Decompress gzip/bgzip buffer [in_buf .. in_buf + in_len) directly into memfd page cache (zero extra copy!)
 static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len, const char *err_name) {
 #ifdef MFD_CLOEXEC
-    int mfd = memfd_create("fast_lastz_gz", MFD_CLOEXEC);
+    int mfd = memfd_create("rabbitlastz_gz", MFD_CLOEXEC);
     if (mfd >= 0) {
         // Fast path 1: Parallel BGZF directly into exact-sized memfd
         uint32_t first_isz = 0;
@@ -252,7 +252,7 @@ static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len,
             uint8_t *out = (uint8_t *)mmap(NULL, out_cap, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
             if (out != MAP_FAILED) {
                 struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
-                if (!d) { fprintf(stderr, "[E::fast_lastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
+                if (!d) { fprintf(stderr, "[E::rabbitlastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
                 size_t in_off = 0, out_off = 0;
                 while (in_off < in_len) {
                     if (in_buf[in_off] == 0) {
@@ -286,7 +286,7 @@ static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len,
                             out = (uint8_t *)np;
                             out_cap = ncap;
                         } else {
-                            fprintf(stderr, "[E::fast_lastz] corrupt gzip stream %s (err=%d)\n",
+                            fprintf(stderr, "[E::rabbitlastz] corrupt gzip stream %s (err=%d)\n",
                                     err_name ? err_name : "<stdin>", (int)r);
                             exit(1);
                         }
@@ -313,7 +313,7 @@ static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len,
     out_cap = (out_cap + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
     uint8_t *out = anon_mmap_huge(out_cap);
     struct libdeflate_decompressor *d = libdeflate_alloc_decompressor();
-    if (!d) { fprintf(stderr, "[E::fast_lastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
+    if (!d) { fprintf(stderr, "[E::rabbitlastz] libdeflate_alloc_decompressor failed\n"); exit(1); }
     size_t in_off = 0, out_off = 0;
     while (in_off < in_len) {
         if (in_buf[in_off] == 0) {
@@ -335,7 +335,7 @@ static FILE *decompress_gz_direct_to_memfd(const uint8_t *in_buf, size_t in_len,
             } else if (r == LIBDEFLATE_INSUFFICIENT_SPACE) {
                 out = anon_mremap_huge(out, out_cap, out_cap * 2ULL, &out_cap);
             } else {
-                fprintf(stderr, "[E::fast_lastz] corrupt gzip stream %s (err=%d)\n",
+                fprintf(stderr, "[E::rabbitlastz] corrupt gzip stream %s (err=%d)\n",
                         err_name ? err_name : "<stdin>", (int)r);
                 exit(1);
             }

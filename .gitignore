@@ -1,4 +1,4 @@
-# Build artifacts
+# Build artifacts and generated binaries
 *.o
 *.a
 *.so
@@ -7,6 +7,12 @@
 *.profdata
 *.gcda
 *.gcno
+/rabbitlastz
+/rabbitlastz-fill
+/bench_1core
 /alnfill_fast
 /fast_lastz
-/bench_1core
+/dropin/
+
+# Local manuscript workspace mirror
+/paper/
