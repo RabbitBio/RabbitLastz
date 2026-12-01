@@ -112,7 +112,7 @@ Evaluated on a dual-socket Intel Xeon Platinum 8373C server (72 physical cores /
 | **FastGA Gap Fill (`72t`)** | Bird (`melGal5 x galGal6`, 651,930 gaps) | `962.86 s` (`alnfill`) | **`50.82 s`** (`47.49 s` at `144t`) | **`18.95x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |
 | **FastGA Gap Fill (`72t`)** | Mammal (`hg38 x mm39`, 130,714 gaps) | `213.18 s` (`alnfill`) | **`14.31 s`** (`13.99 s` at `144t`) | **`14.90x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |
 | **FastGA Gap Fill (`72t`)** | Plant (`Sorghum x Rice`, 42,930 gaps) | `86.82 s` (`alnfill`) | **`5.62 s`** (`5.59 s` at `144t`) | **`15.45x`** (`72t` vs `72t`), 100% PAF SHA-256 exact |
-| **Progressive Cactus (`72c`)** | 10-Bird Whole Genome (`11.19 Gbp`, 4,250 jobs) | `17.31 h` (`810.0 CPU-h`) | **`13.84 h` (`605.7 CPU-h`)** | **`1.39x` LASTZ stage**, **`-3.47 h` wall & `-204.4 CPU-h`** |
+| **Progressive Cactus (`72c`)** | 10-Bird Whole Genome (`11.19 Gbp`, 4,250 jobs) | `16.73 h` (`800.1 CPU-h`) | **`13.84 h` (`605.7 CPU-h`)** | **`1.36x` LASTZ stage**, **`-2.89 h` wall & `-194.4 CPU-h`**, **100% HAL & MAF exact** |
 
 ---
 

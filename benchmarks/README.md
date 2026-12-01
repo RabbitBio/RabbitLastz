@@ -124,12 +124,12 @@ cactus-hal2maf ./js-maf ./outputs/birds.hal ./outputs/chicken.maf.gz \
    ```bash
    python3 benchmarks/compare_hal_arrays.py stock_outputs/birds.hal rl_outputs/birds.hal > hal_cmp.json
    ```
-   Hashes `DNA_ARRAY`, `TOP_ARRAY`, `BOTTOM_ARRAY`, `SEQIDX_ARRAY`, and `halStats --bedSequences` across every extant and ancestral genome (`"same_alignment_arrays": true` on both the 4-species Chromosome-1 `PYTHONHASHSEED=0` control and repeated 10-species `PYTHONHASHSEED=0` runs).
+   Hashes `DNA_ARRAY`, `TOP_ARRAY`, `BOTTOM_ARRAY`, `SEQIDX_ARRAY`, and `halStats --bedSequences` across every extant and ancestral genome (`"same_alignment_arrays": true` between stock Cactus `v4.0.0` and Cactus + RabbitLastz on both the 4-species Chromosome-1 and complete 10-species whole-genome `PYTHONHASHSEED=0` runs).
 2. **MAF Integrity & Record Hash (`verify_maf_summary.py`):**
    ```bash
    python3 benchmarks/verify_maf_summary.py ./outputs/chicken.maf.gz > maf_summary.json
    ```
-   Expected 10-bird `PYTHONHASHSEED=0` RabbitLastz `chicken.maf.gz` (`2,325,393` blocks, `1,065,365,425` chicken reference bases):
+   Expected 10-bird `PYTHONHASHSEED=0` `chicken.maf.gz` (`2,325,393` blocks, `1,065,365,425` chicken reference bases — **100% byte-identical via `gzip -dc | cmp -s` between stock Cactus `v4.0.0` and Cactus + RabbitLastz**):
    - `raw_uncompressed_sha256`: `0c0ebb6834d0c8614b5a0013304056771c461f6515a58b5a2980b1c98f843048`
    - `ordered_alignment_record_sha256`: `48bda2a238637ea48eed3cda8a13740aa4c77ce35dab439a5b8c99febf9e086e`
 3. **100,000-Site Reference Mapping Concordance (`sample_maf_concordance.py`, Table S5C):**

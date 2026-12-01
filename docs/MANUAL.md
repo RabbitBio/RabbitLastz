@@ -303,7 +303,7 @@ cactus-hal2maf ./jobStore ./birds.hal ./birds.maf.gz --refGenome galGal6 --noAnc
 ### 5.2 Scheduling Guidance (`cpu=1` vs. `<blast cpu="N">`)
 
 - **Default `cpu=1` (Recommended for multi-species & scaffold-level datasets):**  
-  By default, Cactus launches thousands of concurrent single-core `lastz` Toil jobs (`cpu=1`). Keeping Cactus's default configuration packs all CPU cores at ~100% slot efficiency without idle reservations on short `< 64 kbp` draft scaffolds (saving `3.47 h` wall time and `204.4 CPU-h` on a 72-core 10-bird `11.19 Gbp` alignment).
+  By default, Cactus launches thousands of concurrent single-core `lastz` Toil jobs (`cpu=1`). Keeping Cactus's default configuration packs all CPU cores at ~100% slot efficiency without idle reservations on short `< 64 kbp` draft scaffolds (saving `2.89 h` wall time and `194.4 CPU-h` on a 72-core 10-bird `11.19 Gbp` alignment with `PYTHONHASHSEED=0`, while producing 100% identical HAL arrays and byte-identical uncompressed MAF output).
 - **Intra-job multithreading (Optional for small, chromosome-scale trees with few jobs):**  
   When aligning a small number of contiguous chromosome-scale assemblies on a many-core node where active `lastz` jobs are fewer than total CPU cores (e.g., `< 50` jobs on `72+` cores), you can wrap `dropin/lastz` to pass `--threads=8` and set `<blast cpu="8">` in `cactus_progressive_config.xml` to accelerate individual long-running chromosomal chunks.
 
