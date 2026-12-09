@@ -13,6 +13,10 @@ FILE *fast_lastz_open_seq_stream(const char *filename);
 void fast_lastz_cli_set_threads(int n);
 int  fast_lastz_cli_get_threads(void);
 
+void fast_lastz_cli_set_red_mask(int mode);
+int  fast_lastz_cli_get_red_mask(void);
+void fast_lastz_cli_apply_red_mask(seq *s, const char *role);
+
 int  fast_lastz_cli_can_accelerate(const control *p, const seq *target, const seq *query, int has_debug_or_stats);
 void fast_lastz_cli_build_target(seq *target, control *p);
 int  fast_lastz_cli_is_active(void);

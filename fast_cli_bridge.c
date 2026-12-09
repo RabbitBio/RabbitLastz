@@ -15,6 +15,7 @@
 #include <immintrin.h>
 
 #include "fast_cli_bridge.h"
+#include "fast_red.h"
 #include "fasta_io.h"
 
 #include "utilities.h"
@@ -91,6 +92,58 @@ void fast_lastz_cli_set_threads(int n) {
 
 int fast_lastz_cli_get_threads(void) {
     return g_cli_threads;
+}
+
+static int g_cli_red_mask = 0; // 0: off; 1: Red + Cactus cap/sketch; 2: vanilla Red
+
+void fast_lastz_cli_set_red_mask(int mode) {
+    g_cli_red_mask = mode;
+}
+
+int fast_lastz_cli_get_red_mask(void) {
+    return g_cli_red_mask;
+}
+
+void fast_lastz_cli_apply_red_mask(seq *s, const char *role) {
+    if (g_cli_red_mask <= 0 || s == NULL || s->v == NULL || s->len == 0) return;
+
+    FastRedConfig cfg;
+    fast_red_default_config(&cfg, g_cli_threads);
+    if (g_cli_red_mask == 2) {
+        cfg.cap_pct    = -1.0;
+        cfg.use_sketch = 0;
+    }
+    cfg.verbose = g_cli_prof_on ? 1 : 0;
+
+    seqpartition *sp = &s->partition;
+    if (sp->p != NULL && sp->len > 0) {
+        FastRedRec *recs = (FastRedRec *)malloc((size_t)sp->len * sizeof(FastRedRec));
+        if (!recs) { perror("malloc FastRedRec"); exit(1); }
+        uint32_t nr = 0;
+        for (u32 ix = 0; ix < sp->len; ix++) {
+            unspos b = sp->p[ix].sepBefore + 1;
+            unspos e = sp->p[ix].sepAfter;
+            uint32_t l = (e > b) ? (uint32_t)(e - b) : 0u;
+            recs[nr].seq = (char *)(s->v + b);
+            recs[nr].len = l;
+            nr++;
+        }
+        fast_red_mask_records(recs, nr, &cfg, NULL, role);
+        free(recs);
+    } else {
+        static int s_warned_stream = 0;
+        if (role && strcmp(role, "query") == 0 && s->len < 100000u && !s_warned_stream) {
+            fprintf(stderr,
+                    "[W::fast_red] query loaded as single contig (%u bp) without [multiple]; "
+                    "pass 'query.fa[multiple]' for whole-genome Red k-mer statistics.\n",
+                    (unsigned)s->len);
+            s_warned_stream = 1;
+        }
+        FastRedRec rec;
+        rec.seq = (char *)s->v;
+        rec.len = (uint32_t)s->len;
+        fast_red_mask_records(&rec, 1u, &cfg, NULL, role);
+    }
 }
 
 static inline uint32_t cli_lzcnt32_safe(uint32_t x) {

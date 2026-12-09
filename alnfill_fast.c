@@ -18,6 +18,7 @@
 #include <immintrin.h>
 
 #include "fast_engine.h"
+#include "fast_red.h"
 #include "fasta_io.h"
 
 #define ALNFILL_FAST_VERSION "rabbitlastz-fill 1.1.2"
@@ -761,6 +762,7 @@ static void print_usage(FILE *f) {
         "  -t INT        number of worker threads [all online CPUs]\n"
         "  -o FILE       output PAF file [stdout]\n"
         "  -p FILE       prepend FastGA backbone PAF[.gz] directly into output (zero-copy merge)\n"
+        "  -R,--red-mask in-memory Red repeat soft-masking for raw/unmasked assemblies (single-pass I/O)\n"
         "  -w STR        ignored (in-process, zero temp files; accepted for drop-in compat)\n"
         "  -z STR        ignored (in-process engine; accepted for drop-in compat)\n"
         "  -P            collect and print per-stage timing breakdown\n"
@@ -783,18 +785,32 @@ int main(int argc, char **argv) {
     const char *backbone_paf = NULL;
     int collect_timing = 0;
     int verbose = 0;
+    int red_mode = 0; // 0: off (default bit-exact); 1: Red + Cactus cap/sketch; 2: vanilla Red
 
+    int dst_argc = 1;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) { puts(ALNFILL_FAST_VERSION); return 0; }
         if (strcmp(argv[i], "--help") == 0)    { print_usage(stdout); return 0; }
+        if (strcmp(argv[i], "--red-mask") == 0 || strcmp(argv[i], "--red-mask=cactus") == 0) {
+            red_mode = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--red-mask=vanilla") == 0) {
+            red_mode = 2;
+            continue;
+        }
+        argv[dst_argc++] = argv[i];
     }
+    argc = dst_argc;
+    argv[argc] = NULL;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:o:p:w:z:v:PVh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:o:p:w:z:v:RPVh")) != -1) {
         switch (opt) {
             case 't': n_threads = atoi(optarg); break;
             case 'o': out_path = optarg; break;
             case 'p': backbone_paf = optarg; break;
+            case 'R': red_mode = 1; break;
             case 'w': break;
             case 'z': break;
             case 'v': verbose = atoi(optarg); break;
@@ -869,6 +885,32 @@ int main(int argc, char **argv) {
             tdict->n_seqs, tdict->seq_len / 1e6, la_t.elapsed,
             qdict->n_seqs, qdict->seq_len / 1e6, la_q.elapsed,
             t_load_fa, n_intervals, t_load_iv);
+
+    // 2.5 Optional single-pass in-memory whole-genome Red soft-masking (prior to NUMA replication!)
+    if (red_mode > 0) {
+        FastRedConfig rcfg;
+        fast_red_default_config(&rcfg, n_threads);
+        if (red_mode == 2) {
+            rcfg.cap_pct    = -1.0;
+            rcfg.use_sketch = 0;
+        }
+        rcfg.verbose = (verbose > 0 || collect_timing) ? 1 : 0;
+
+        GenomeArena *arenas[2] = { tdict, qdict };
+        const char  *labels[2] = { "ref", "qry" };
+        for (int ai = 0; ai < 2; ai++) {
+            GenomeArena *ga = arenas[ai];
+            if (ga->n_seqs == 0 || ga->seq_len == 0) continue;
+            FastRedRec *rrecs = (FastRedRec *)malloc((size_t)ga->n_seqs * sizeof(FastRedRec));
+            if (!rrecs) { perror("malloc FastRedRec"); exit(1); }
+            for (uint32_t s = 0; s < ga->n_seqs; s++) {
+                rrecs[s].seq = ga->seq_pool + ga->recs[s].off;
+                rrecs[s].len = ga->recs[s].len;
+            }
+            fast_red_mask_records(rrecs, ga->n_seqs, &rcfg, NULL, labels[ai]);
+            free(rrecs);
+        }
+    }
 
     // 3. Plan NUMA-balanced CPU pinning
     int assign_cpu[MAX_CPUS];

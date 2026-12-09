@@ -130,10 +130,10 @@ all: rabbitlastz rabbitlastz-fill dropin bench_1core
 bench_1core: bench_1core.o $(CORE_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-rabbitlastz-fill: alnfill_fast.o $(CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz-fill: alnfill_fast.o fast_red.o $(CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-rabbitlastz: fast_cli_bridge.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz: fast_cli_bridge.o fast_red.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 dropin: rabbitlastz rabbitlastz-fill

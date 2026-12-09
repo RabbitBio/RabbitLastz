@@ -972,6 +972,8 @@ next_target:
 				}
 #endif // allowSeveralTargets
 
+		fast_lastz_cli_apply_red_mask (target, "target");
+
 		if (reverseNeeded)
 			{
 			targetRev = (u8*) copy_reverse_of_string ((char*) target->v, target->len);
@@ -1504,6 +1506,9 @@ next_target:
 			                 hitProcInfo);
 			continue;
 			}
+
+		if (!currParams->clonedQuery)
+			fast_lastz_cli_apply_red_mask (query, "query");
 
 		memory_checkpoint_2 ("[[* Query #%d, %s (loaded) ]]\n",
 		                     numQueries,
@@ -4740,6 +4745,7 @@ static void usage (void)
 	fprintf (helpout, "  --step=<length>        set step length (default is %u)\n",
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
+	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -4859,6 +4865,7 @@ static void all_options (void)
 	fprintf (helpout, "  --step=<length>        set step length (default is %u)\n",
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
+	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -6027,6 +6034,27 @@ static void parse_options_loop
 			if (tempInt <= 0)
 				suicidef ("-t must be positive");
 			fast_lastz_cli_set_threads (tempInt);
+			goto next_arg_erase;
+			}
+
+		// --red-mask[=cactus|vanilla] / --nored-mask
+
+		if ((strcmp (arg, "--red-mask") == 0)
+		 || (strcmp (arg, "--red-mask=cactus") == 0))
+			{
+			fast_lastz_cli_set_red_mask (1);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--red-mask=vanilla") == 0)
+			{
+			fast_lastz_cli_set_red_mask (2);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--nored-mask") == 0)
+			{
+			fast_lastz_cli_set_red_mask (0);
 			goto next_arg_erase;
 			}
 

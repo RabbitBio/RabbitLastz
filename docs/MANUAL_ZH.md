@@ -145,6 +145,7 @@ rabbitlastz <目标序列[[起始..终止]]][动作修饰符] [<查询序列[[�
 | | `--[no]entropy` | 开启 | 基于碱基组成熵修正 HSP 得分以抑制低复杂度假阳性。 |
 | **数量截断** | `--queryhspbest=<N>` | 关闭 | 每条查询序列仅保留得分最高的前 `N` 个 HSP。 |
 | | `--self` / `--[no]mirror` / `--notrivial` | 关闭 | 自比对模式（`v1.1` 原生支持上三角 CSR 二分剪枝与多线程加速，含镜像与对角线自身剔除）。 |
+| **在线软掩蔽** | `--red-mask[=vanilla]` | 关闭 | 针对未做软掩蔽的原始组装（raw assembly），在内存中单遍 IO 完成多线程 + SIMD `Red` 重复序列软掩蔽（默认启用 Cactus `v4.0.0` 的 `-cap 99.8 -sketch 1` 增强模式，`=vanilla` 为标准 Red）。 |
 
 ### 3.5 输出格式说明
 
@@ -177,6 +178,7 @@ rabbitlastz-fill [选项] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-t INT` | 当前可用全部核数 | 并行比对线程数（自动跨 NUMA 节点绑核并按节点克隆 2 MiB 透明大页序列池）。 |
 | `-o FILE` | 标准输出 `stdout` | 输出 `PAF:wfmash` 文件路径。 |
 | `-p FILE` | 无 | 在加载 FASTA 的同时，通过内核零拷贝 `copy_file_range` 并发将 `FastGA` 骨架 `PAF[.gz]` 合并至输出文件头部。 |
+| `-R`, `--red-mask` | 关闭 | 针对未软掩蔽的原始组装（raw assembly），在 `seq_pool` 加载完成后、NUMA 克隆前原地完成全基因组多线程 + SIMD `Red` 软掩蔽（单遍读 IO、零临时磁盘文件）。 |
 | `-P` | 关闭 | 向 `stderr` 输出五阶段 CPU 秒剖析（`prep`、`postab`、`seed+xdrop`、`gapped`、`output`）及各线程负载均衡统计。 |
 | `-w STR` / `-z STR` | 忽略 | 为兼容原版 `alnfill` 命令行参数保留的占位选项（单进程内存执行无需临时目录或外部路径）。 |
 | `-V` / `-h` | — | 打印版本号 / 帮助信息。 |
@@ -205,6 +207,9 @@ alngap -t32 -e0 backbone.paf > intervals.txt
 ```bash
 # 直接从两个 FASTA(.gz) 生成完整合并 PAF：
 ./scripts/run_fastga_lastz_paf.sh -t 72 ref.fa.gz qry.fa.gz whole_genome.paf
+
+# 若输入为未做过 RepeatMasker/Red 的原始全大写组装（raw assembly），加上 -R 即可单遍 IO 内存软掩蔽并补洞：
+./scripts/run_fastga_lastz_paf.sh -R -t 72 raw_ref.fa.gz raw_qry.fa.gz whole_genome.paf
 
 # 同时调用 UCSC Chain/Net 工具链生成共线性 MAF（需 PATH 中已安装 faToTwoBit、chainNet、axtToMaf 等）：
 ./scripts/run_fastga_lastz_paf.sh -t 72 -m syntenic.maf ref.fa.gz qry.fa.gz whole_genome.paf

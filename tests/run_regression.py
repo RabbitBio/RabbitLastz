@@ -242,6 +242,35 @@ def run_suite_for_binaries(rlz_bin: Path, rlz_fill: Path, label: str, lastz_ref:
             checks += 1
         print("  [PASS] rabbitlastz-fill multi-interval + backbone merge (-p) deterministic across -t 1,2,4,8")
 
+        # 4. In-memory Red repeat soft-masking (--red-mask / -R) determinism across -t 1,2,4,8
+        raw_t = tmp / "raw_upper_t.fa"
+        raw_q = tmp / "raw_upper_q.fa"
+        rep_unit = ("CCCAT" * 120) + ("ACGTACGTAGCTAGCTAGCTGATCGATCGT" * 20)
+        u_t = [ln if ln.startswith(">") else ln.upper() for ln in inp["multi_t"].read_text().splitlines()]
+        u_q = [ln if ln.startswith(">") else ln.upper() for ln in inp["multi_q"].read_text().splitlines()]
+        # Inject unmasked high-copy satellite blocks to exercise Sketch + Red HMM
+        raw_t.write_text("\n".join(u_t) + "\n" + (rep_unit * 8) + "\n")
+        raw_q.write_text("\n".join(u_q) + "\n" + (rep_unit * 8) + "\n")
+
+        red_cli_1 = run_cmd([str(rlz_bin), "--red-mask", f"{raw_t}[multiple]", f"{raw_q}[multiple]", "--format=paf:wfmash", "-t", "1"])
+        assert len(red_cli_1) > 0, f"[{label}] Empty output on --red-mask"
+        for th in (2, 4, 8):
+            red_cli_mt = run_cmd([str(rlz_bin), "--red-mask", f"{raw_t}[multiple]", f"{raw_q}[multiple]", "--format=paf:wfmash", "-t", str(th)])
+            if red_cli_mt != red_cli_1:
+                raise AssertionError(f"[{label}] --red-mask multi-thread mismatch (-t 1 vs -t {th})")
+            checks += 1
+
+        paf_r1 = tmp / "fill_red_1.paf"
+        run_cmd([str(rlz_fill), "-R", "-t", "1", "-p", str(inp["backbone"]), "-o", str(paf_r1), str(raw_t), str(raw_q), str(inp["intervals"])])
+        rlines_1 = sorted(paf_r1.read_bytes().splitlines())
+        for th in (2, 4, 8):
+            paf_rmt = tmp / f"fill_red_{th}.paf"
+            run_cmd([str(rlz_fill), "-R", "-t", str(th), "-p", str(inp["backbone"]), "-o", str(paf_rmt), str(raw_t), str(raw_q), str(inp["intervals"])])
+            if sorted(paf_rmt.read_bytes().splitlines()) != rlines_1:
+                raise AssertionError(f"[{label}] rabbitlastz-fill -R sorted PAF mismatch (-t 1 vs -t {th})")
+            checks += 1
+        print("  [PASS] in-memory Red soft-masking (--red-mask & fill -R) deterministic across -t 1,2,4,8")
+
     return checks
 
 

@@ -11,6 +11,7 @@ FAST_LASTZ_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 THREADS="$(nproc 2>/dev/null || echo 16)"
 WORKDIR=""
 KEEP_TMP=0
+RED_MASK=0
 MAF_OUT=""
 BIN_DIR="${FASTGA_BIN_DIR:-}"
 ALNFILL_BIN="${ALNFILL_BIN:-${FAST_LASTZ_DIR}/rabbitlastz-fill}"
@@ -31,18 +32,20 @@ Options:
   -a PATH    Path to rabbitlastz-fill binary [${ALNFILL_BIN}]
   -w DIR     Working directory for temporary GDB/GIX/backbone files [mktemp]
   -m FILE    Also run PAFtoPSL + UCSC Chain/Net pipeline to produce syntenic MAF
+  -R         Enable single-pass in-memory Red soft-masking in rabbitlastz-fill for raw assemblies
   -k         Keep temporary working directory
   -h         Show this help message
 EOF
 }
 
-while getopts ":t:b:a:w:m:kh" opt; do
+while getopts ":t:b:a:w:m:Rkh" opt; do
     case "${opt}" in
         t) THREADS="${OPTARG}" ;;
         b) BIN_DIR="${OPTARG}" ;;
         a) ALNFILL_BIN="${OPTARG}" ;;
         w) WORKDIR="${OPTARG}" ;;
         m) MAF_OUT="${OPTARG}" ;;
+        R) RED_MASK=1 ;;
         k) KEEP_TMP=1 ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 1 ;;
@@ -148,7 +151,11 @@ ALNGAP_T=$(( THREADS < 32 ? THREADS : 32 ))
 T2=$(date +%s.%N)
 
 echo "[3/3] Filling gaps & merging PAF via rabbitlastz-fill..." >&2
-"${ALNFILL_BIN}" -t "${THREADS}" -p "${WORKDIR}/Query_Target.paf" -o "${OUT_PAF}" \
+FILL_EXTRA_ARGS=()
+if [[ "${RED_MASK}" -eq 1 ]]; then
+    FILL_EXTRA_ARGS+=("-R")
+fi
+"${ALNFILL_BIN}" "${FILL_EXTRA_ARGS[@]}" -t "${THREADS}" -p "${WORKDIR}/Query_Target.paf" -o "${OUT_PAF}" \
     "${REF_FA}" "${QRY_FA}" "${WORKDIR}/intervals.txt"
 T3=$(date +%s.%N)
 
