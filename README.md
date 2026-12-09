@@ -57,6 +57,9 @@ make install PREFIX=/usr/local
 
 # Chromosome or multi-contig self-alignment (--self, natively accelerated in v1.1)
 ./rabbitlastz -t 32 chr.fa.gz --self --format=maf > self_alignments.maf
+
+# Raw / unmasked de-novo assemblies: single-pass in-memory Red repeat soft-masking (--red-mask)
+./rabbitlastz -t 32 --red-mask "raw_target.fa.gz[multiple]" "raw_query.fa.gz[multiple]" --format=maf > raw_alignments.maf
 ```
 
 ### 3. Zero-Configuration Drop-In for Progressive Cactus
@@ -79,6 +82,10 @@ cactus-hal2maf ./jobStore ./alignment.hal ./alignment.maf.gz --refGenome galGal6
 
 # Or run the unified FastGA -> alngap -> rabbitlastz-fill -> PAF (and optional -m MAF) script:
 ./scripts/run_fastga_lastz_paf.sh -t 72 ref.fa.gz qry.fa.gz whole_genome.paf
+
+# For raw / unmasked assemblies (no prior RepeatMasker/Red needed — single-pass in-memory Red masking via -R):
+./scripts/run_fastga_lastz_paf.sh -R -t 72 raw_ref.fa.gz raw_qry.fa.gz whole_genome.paf
+./rabbitlastz-fill -R -t 72 -p backbone.paf -o whole_genome.paf raw_ref.fa.gz raw_qry.fa.gz intervals.txt
 ```
 
 ### 5. Automated Regression Tests & Benchmark Reproducibility
@@ -118,4 +125,4 @@ Evaluated on a dual-socket Intel Xeon Platinum 8373C server (72 physical cores /
 
 ## License & Acknowledgements
 
-RabbitLastz is released under the [MIT License](LICENSE). It builds upon the upstream [LASTZ](https://github.com/lastz/lastz) (`1.04.60`) alignment framework developed by Bob Harris (Pennsylvania State University) and embeds [libdeflate](https://github.com/ebiggers/libdeflate) (`v1.22`, MIT License) by Eric Biggers for in-memory gzip/BGZF decompression.
+RabbitLastz is released under the [MIT License](LICENSE). It builds upon the upstream [LASTZ](https://github.com/lastz/lastz) (`1.04.60`) alignment framework developed by Bob Harris (Pennsylvania State University), embeds [libdeflate](https://github.com/ebiggers/libdeflate) (`v1.22`, MIT License) by Eric Biggers for in-memory gzip/BGZF decompression, and incorporates an in-memory multithreaded SIMD implementation of [Red](https://doi.org/10.1186/s12859-015-0654-5) (Hani Z. Girgis, NCBI/NLM/NIH, U.S. public domain) with Progressive Cactus count-cap and seed-sketch repeat masking.

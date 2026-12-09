@@ -194,6 +194,7 @@ All upstream `lastz 1.04.60` flags are supported (`./rabbitlastz --help=full` pr
 | | `--maxwordcount=<N>` | off | Dynamic target seed frequency filter. |
 | | `--masking=<N>` | off | Dynamically mask target bases covered more than `N` times. |
 | | `--self` / `--[no]mirror` / `--notrivial` | off | Self-alignment mode (natively accelerated via upper-triangle CSR binary-search pruning, with symmetric mirroring and trivial-diagonal suppression). |
+| **In-Memory Soft-Masking** | `--red-mask[=vanilla]` | off | Single-pass in-memory multithreaded + SIMD `Red` repeat soft-masking for raw/unmasked assemblies (defaults to Progressive Cactus `-cap 99.8 -sketch 1`; `=vanilla` runs standard Red without cap/sketch). |
 
 ### 3.5 Output Formats
 
@@ -231,6 +232,7 @@ rabbitlastz-fill [options] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-t INT` | All allowed CPUs | Number of alignment worker threads. |
 | `-o FILE` | `stdout` | Output `PAF:wfmash` file path. |
 | `-p FILE` | none | Concurrently prepend `FastGA` backbone `PAF[.gz]` into `-o` using zero-copy kernel `copy_file_range` (eliminates separate `cat` step). |
+| `-R`, `--red-mask` | off | Single-pass in-memory whole-genome multithreaded + SIMD `Red` repeat soft-masking for raw/unmasked assemblies (executed in-place on `seq_pool` prior to NUMA replication; zero temporary files). |
 | `-P` | off | Collect and print 5-stage aggregate worker CPU-second breakdown (`prep`, `postab`, `seed+xdrop`, `gapped`, `output`) to `stderr`. |
 | `-v INT` | `0` | Verbosity level. |
 | `-w STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -w`. |
@@ -256,6 +258,7 @@ FastGA -pafx -T32 qry.fa ref.fa > backbone.paf
 alngap -t32 -e0 backbone.paf > intervals.txt
 
 # 3. Fill all gaps in memory across 72 cores and merge backbone PAF in one pass
+#    (Add -R when ref/qry are raw unmasked assemblies!)
 ./rabbitlastz-fill -t 72 -P -p backbone.paf -o merged_wga.paf ref.fa.gz qry.fa.gz intervals.txt
 ```
 
@@ -274,6 +277,7 @@ alngap -t32 -e0 backbone.paf > intervals.txt
 | `-a PATH` | Custom path to `rabbitlastz-fill` binary (default: `./rabbitlastz-fill`). |
 | `-w DIR` | Scratch directory for temporary GDB/GIX/interval files (default: `mktemp -d`). |
 | `-m FILE` | Optional: convert merged PAF to syntenic UCSC MAF via `faToTwoBit`, `PAFtoPSL`, `pslToChain`, `chainNet`, `netSyntenic`, and `axtToMaf` (requires UCSC Kent tools in `PATH`). |
+| `-R` | Enable single-pass in-memory `Red` repeat soft-masking (`rabbitlastz-fill -R`) for raw/unmasked assemblies. |
 | `-k` | Keep temporary working directory after completion. |
 
 ---
