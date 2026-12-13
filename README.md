@@ -2,7 +2,7 @@
 
 **Bit-Exact Acceleration of LASTZ on Multicore CPUs**
 
-[![Release: v1.1.2](https://img.shields.io/badge/Release-v1.1.2-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.1.2)
+[![Release: v1.2.0](https://img.shields.io/badge/Release-v1.2.0-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.2.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)** | **[Benchmarks & Reproducibility](benchmarks/README.md)**
@@ -19,9 +19,20 @@ RabbitLastz provides two executables and zero-configuration drop-in wrappers wit
 
 ## Quick Start
 
-### 1. Build
+### 1. Prebuilt Standalone Static Release or Build from Source
 
-Requires Linux (or POSIX OS) with `gcc` (>= 9), `clang` (>= 11), or Intel `icx`:
+**Option A — Zero-dependency Linux `x86_64` static release (no compilation or `glibc` dependencies):**
+
+```bash
+# Download and unpack from GitHub Releases (auto-dispatches AVX-512 -> AVX2 -> Scalar via CPUID)
+curl -LO https://github.com/RabbitBio/RabbitLastz/releases/download/v1.2.0/rabbitlastz-v1.2.0-linux-x86_64-static.tar.gz
+tar -xzf rabbitlastz-v1.2.0-linux-x86_64-static.tar.gz
+cd rabbitlastz-v1.2.0-linux-x86_64-static
+./rabbitlastz --version
+./rabbitlastz-fill --version
+```
+
+**Option B — Build from source** (requires Linux/POSIX with `gcc` >= 9, `clang` >= 11, or Intel `icx`):
 
 ```bash
 git clone https://github.com/RabbitBio/RabbitLastz.git
@@ -35,6 +46,9 @@ make clean && make CC=gcc ISA=avx2 -j
 
 # Portable baseline scalar C build (runs on any architecture)
 make clean && make CC=gcc ISA=scalar -j
+
+# Build universal zero-dependency static release bundle into ./dist/
+make static-release
 
 # Optional system/prefix installation (installs rabbitlastz and rabbitlastz-fill to $PREFIX/bin)
 make install PREFIX=/usr/local

@@ -1,0 +1,76 @@
+name: Release Static Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release version label (e.g. v1.2.0)'
+        required: false
+        default: 'v1.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64-static:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version tag
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "tag=${{ github.event.inputs.tag || 'v1.2.0' }}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build zero-dependency multi-ISA static release bundle
+        run: |
+          chmod +x scripts/build_static_release.sh
+          CC=gcc ./scripts/build_static_release.sh "${{ steps.ver.outputs.tag }}"
+
+      - name: Verify static bundle across Scalar and AVX2 (plus native auto-dispatch)
+        run: |
+          PKG="rabbitlastz-${{ steps.ver.outputs.tag }}-linux-x86_64-static"
+          tar -xzf "dist/${PKG}.tar.gz" -C /tmp
+          export RABBITLASTZ_BIN="/tmp/${PKG}/rabbitlastz"
+          export RABBITLASTZ_FILL_BIN="/tmp/${PKG}/rabbitlastz-fill"
+          echo "=== Testing static bundle [RABBITLASTZ_ISA=scalar] ==="
+          RABBITLASTZ_ISA=scalar python3 tests/run_regression.py
+          echo "=== Testing static bundle [RABBITLASTZ_ISA=avx2] ==="
+          RABBITLASTZ_ISA=avx2 python3 tests/run_regression.py
+          echo "=== Testing static bundle [auto CPUID dispatch via dropin symlinks] ==="
+          RABBITLASTZ_BIN="/tmp/${PKG}/dropin/lastz" \
+          RABBITLASTZ_FILL_BIN="/tmp/${PKG}/dropin/alnfill" \
+          python3 tests/run_regression.py
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rabbitlastz-${{ steps.ver.outputs.tag }}-linux-x86_64-static
+          path: |
+            dist/rabbitlastz-${{ steps.ver.outputs.tag }}-linux-x86_64-static.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/rabbitlastz-${{ steps.ver.outputs.tag }}-linux-x86_64-static.tar.gz
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          body: |
+            ### Standalone Zero-Dependency Linux `x86_64` Static Bundle (`${{ steps.ver.outputs.tag }}`)
+
+            - **Zero external dependencies** (`-static`, no shared `glibc` / `.so` version requirements; runs out of the box on any Linux `x86_64` distribution, HPC cluster node, or container).
+            - **Zero-overhead hardware CPUID auto-dispatch**: transparently dispatches to full **`AVX-512`** (`Ice Lake+` / `Sapphire Rapids` / `AMD Zen 4+`), portable **`AVX2 + BMI2`** (`x86-64-v3`), or baseline **`Scalar`** at startup via `execv` (`0%` performance loss on modern CPUs, zero `Illegal instruction` failures on heterogeneous clusters).
+            - **Highlights in `v1.2.0`**:
+              - Single-pass in-memory multithreaded + SIMD **`Red` repeat soft-masking** (`rabbitlastz-fill -R` / `rabbitlastz --red-mask` / `scripts/run_fastga_lastz_paf.sh -R`) for raw/unmasked *de novo* assemblies (100% byte-identical masking to Progressive Cactus `Red -cap 99.8 -sketch 1`, `10x–15x` faster with zero temporary disk I/O).
+              - 100% bit-exact `LASTZ 1.04.60` (`cmp -s`) and `alnfill` (`PAF:wfmash`) compatibility when `-R` / `--red-mask` is not specified.

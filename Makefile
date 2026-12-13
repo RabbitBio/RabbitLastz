@@ -1,6 +1,7 @@
 # Portable high-performance Makefile for RabbitLastz (rabbitlastz / rabbitlastz-fill)
 # Auto-selects Intel icx -> clang -> gcc with multi-ISA support:
 #   make               (ISA=native: AVX-512BW/VBMI/BITALG/VNNI + BMI2 on supported CPUs)
+#   make ISA=avx512    (Portable Ice Lake+ / Zen 4+ AVX-512BW/VBMI/VBMI2/BITALG/VNNI build)
 #   make ISA=avx2      (AVX2 + BMI2 + FMA, portable across x86-64 v3 CPUs)
 #   make ISA=scalar    (Portable baseline scalar C)
 # Zero external library dependencies beyond -lm -lpthread (vendors libdeflate v1.22)
@@ -31,7 +32,20 @@ VERSION_DEFS := \
 BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -Ilz_glue -Ithird_party/libdeflate
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
-ifeq ($(ISA),avx2)
+AVX512_PORTABLE_FLAGS := -march=x86-64-v3 -mavx512f -mavx512cd -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi -mavx512vbmi2 -mavx512bitalg -mavx512vnni
+
+ifeq ($(ISA),avx512)
+  ifneq ($(findstring icx,$(CC)),)
+    OPT_CFLAGS  := -O3 $(AVX512_PORTABLE_FLAGS) -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 $(AVX512_PORTABLE_FLAGS) -fp-model=precise -flto
+  else ifneq ($(findstring clang,$(CC)),)
+    OPT_CFLAGS  := -O3 $(AVX512_PORTABLE_FLAGS) -flto $(WARN_BASE) -Wno-deprecated-non-prototype
+    OPT_LDFLAGS := -O3 $(AVX512_PORTABLE_FLAGS) -flto
+  else
+    OPT_CFLAGS  := -O3 $(AVX512_PORTABLE_FLAGS) -flto=auto $(WARN_BASE)
+    OPT_LDFLAGS := -O3 $(AVX512_PORTABLE_FLAGS) -flto=auto
+  endif
+else ifeq ($(ISA),avx2)
   ifneq ($(findstring icx,$(CC)),)
     OPT_CFLAGS  := -O3 -mavx2 -mbmi2 -mlzcnt -mpopcnt -mfma -mno-avx512f -fp-model=precise -flto $(WARN_BASE) -Wno-deprecated-non-prototype
     OPT_LDFLAGS := -O3 -fp-model=precise -flto
@@ -148,10 +162,13 @@ install: rabbitlastz rabbitlastz-fill
 test: rabbitlastz rabbitlastz-fill dropin
 	python3 tests/run_regression.py
 
+static-release:
+	bash scripts/build_static_release.sh
+
 clean:
 	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
 	      bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
 	      *.profraw *.profdata *.gcda *.gcno
 	rm -rf dropin
 
-.PHONY: all dropin install test clean
+.PHONY: all dropin install test static-release clean
