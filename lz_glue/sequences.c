@@ -2512,6 +2512,175 @@ static unspos parse_fasta
 	// within our index limits
 
 	prevCh = '\n';
+	if (storeEm && startLimit == 0 && endLimit == 0 && _seq->separatorCh == 0 && _seq->f != NULL)
+		{
+		char fbuf[65536];
+		int  allowAmbi = _seq->allowAmbiDNA;
+		while (_seq->pendingLen > 0)
+			{
+			_seq->pendingLen--;
+			u8 uc = (u8) *(_seq->pendingStack++);
+			if (uc == ' ' || uc == '\t') continue;
+			if (prevCh == '\n' && uc == '>')
+				{
+				seq_ungetc ('>', _seq);
+				goto fasta_scan_done;
+				}
+			u8 ft = char_to_fasta_type[uc];
+			if (ft == _nucleotide || (ft == _ambiguous && allowAmbi))
+				{
+				if (_seq->len > maxSequenceLen - 2)
+					{
+					seq_ungetc ((char)uc, _seq);
+					goto slow_parse_fasta;
+					}
+				sequence_long_enough (_seq, _seq->len + 2, true);
+				_seq->v[_seq->len++] = uc;
+				index++;
+				count++;
+				prevCh = (int)uc;
+				}
+			else if (ft == _newline)
+				{
+				prevCh = '\n';
+				}
+			else
+				{
+				ch = (int)uc;
+				goto bad_char;
+				}
+			}
+
+		for (;;)
+			{
+			size_t nr = 0;
+			if (prevCh == '\n')
+				{
+				int c0;
+				do { c0 = getc_unlocked (_seq->f); } while (c0 == ' ' || c0 == '\t');
+				if (c0 == EOF)
+					{
+					if (ferror (_seq->f))
+						suicidef_with_perror ("fread failed for %s", _seq->filename);
+					break;
+					}
+				if (c0 == '>')
+					{
+					seq_ungetc ('>', _seq);
+					goto fasta_scan_done;
+					}
+				if (char_to_fasta_type[(u8)c0] == _newline)
+					{
+					prevCh = '\n';
+					continue;
+					}
+				fbuf[0] = (char)c0;
+				if (fgets (fbuf + 1, (int)(sizeof(fbuf) - 1), _seq->f) == NULL)
+					{
+					if (ferror (_seq->f))
+						suicidef_with_perror ("fgets failed for %s", _seq->filename);
+					nr = 1;
+					}
+				else
+					{
+					nr = 1 + strlen (fbuf + 1);
+					}
+				}
+			else
+				{
+				if (fgets (fbuf, (int)sizeof(fbuf), _seq->f) == NULL)
+					{
+					if (ferror (_seq->f))
+						suicidef_with_perror ("fgets failed for %s", _seq->filename);
+					break;
+					}
+				nr = strlen (fbuf);
+				if (nr == 0) break;
+				}
+
+			if (_seq->len > maxSequenceLen - (unspos)nr - 1)
+				{
+				if (nr <= 512)
+					{
+					for (size_t j = nr; j > 0; j--) seq_ungetc (fbuf[j - 1], _seq);
+					}
+				else if (fseek (_seq->f, -(long)nr, SEEK_CUR) != 0)
+					{
+					suicidef_with_perror ("fseek failed for %s", _seq->filename);
+					}
+				goto slow_parse_fasta;
+				}
+			sequence_long_enough (_seq, _seq->len + (unspos)nr + 2, true);
+			u8*    dst     = _seq->v;
+			unspos len     = _seq->len;
+			unspos old_len = len;
+
+			for (size_t i = 0; i < nr; i++)
+				{
+				u8 uc = (u8)fbuf[i];
+				u8 ft = char_to_fasta_type[uc];
+				if (__builtin_expect (ft == _nucleotide, 1))
+					{
+					dst[len++] = uc;
+					prevCh = (int)uc;
+					continue;
+					}
+				if (uc == ' ' || uc == '\t') continue;
+				if (ft == _newline)
+					{
+					prevCh = '\n';
+					continue;
+					}
+				if (prevCh == '\n' && uc == '>')
+					{
+					unspos dlen = len - old_len;
+					_seq->len = len;
+					index += dlen;
+					count += dlen;
+					if (nr - i <= 512)
+						{
+						for (size_t j = nr; j > i; j--) seq_ungetc (fbuf[j - 1], _seq);
+						}
+					else if (fseek (_seq->f, -(long)(nr - i), SEEK_CUR) != 0)
+						{
+						suicidef_with_perror ("fseek failed for %s", _seq->filename);
+						}
+					goto fasta_scan_done;
+					}
+				if (ft == _ambiguous && allowAmbi)
+					{
+					dst[len++] = uc;
+					prevCh = (int)uc;
+					continue;
+					}
+				{
+				unspos dlen = len - old_len;
+				_seq->len = len;
+				index += dlen;
+				count += dlen;
+				if (nr - (i + 1) <= 512)
+					{
+					for (size_t j = nr; j > i + 1; j--) seq_ungetc (fbuf[j - 1], _seq);
+					}
+				else
+					{
+					(void) fseek (_seq->f, -(long)(nr - (i + 1)), SEEK_CUR);
+					}
+				ch = (int)uc;
+				goto bad_char;
+				}
+				}
+			{
+			unspos dlen = len - old_len;
+			_seq->len = len;
+			index += dlen;
+			count += dlen;
+			}
+			}
+		goto fasta_scan_done;
+		}
+
+slow_parse_fasta:
 	ch     = skip_seq_whitespace (_seq);
 	while (ch != EOF)
 		{
@@ -2570,6 +2739,7 @@ static unspos parse_fasta
 		ch = skip_seq_whitespace (_seq);
 		}
 
+fasta_scan_done:
 	if (storeEm)
 		{
 		if (_seq->v == NULL)
@@ -7738,7 +7908,7 @@ static void revcomp_in_place
 	unspos	off = 0;
 
 #if defined(__AVX512VBMI__)
-	if (seqLen >= 128 && nucToComplement == nuc_to_complement)
+	if (seqLen >= 128 && nucToComplement != NULL)
 		{
 		static const uint8_t rev_idx[64] __attribute__((aligned(64))) = {
 			63,62,61,60,59,58,57,56, 55,54,53,52,51,50,49,48,
@@ -7747,8 +7917,8 @@ static void revcomp_in_place
 			15,14,13,12,11,10, 9, 8,  7, 6, 5, 4, 3, 2, 1, 0
 		};
 		const __m512i v_rev  = _mm512_load_si512 ((const void*) rev_idx);
-		const __m512i v_cmp0 = _mm512_loadu_si512 ((const void*) (nuc_to_complement +  0));
-		const __m512i v_cmp1 = _mm512_loadu_si512 ((const void*) (nuc_to_complement + 64));
+		const __m512i v_cmp0 = _mm512_loadu_si512 ((const void*) (nucToComplement +  0));
+		const __m512i v_cmp1 = _mm512_loadu_si512 ((const void*) (nucToComplement + 64));
 		unspos half = seqLen >> 1;
 		for ( ; off + 64 <= half ; off += 64)
 			{

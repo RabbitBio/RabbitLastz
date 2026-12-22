@@ -1472,10 +1472,126 @@ void score_segments
 //
 //----------
 
+typedef struct
+	{
+	u64 key;
+	u32 idx;
+	u32 pad;
+	} SegSortItem;
+
+static int fast_sort_segment_slice
+   (segment*	segs,
+	u32			n,
+	int (*qCompare) (const void* el1, const void* el2))
+	{
+	if (n < 256 || sizeof(unspos) > 4 || sizeof(score) > 4)
+		return false;
+
+	int mode = 0;
+	if      (qCompare == qSegmentsByDecreasingScore) mode = 1;
+	else if (qCompare == qSegmentsByDiag)            mode = 2;
+	else if (qCompare == qSegmentsByPos1)            mode = 3;
+	else if (qCompare == qSegmentsByPos2)            mode = 4;
+	else return false;
+
+	size_t item_bytes = (size_t)n * sizeof(SegSortItem);
+	size_t seg_bytes  = (size_t)n * sizeof(segment);
+	u8* arena = (u8*) malloc (2 * item_bytes + seg_bytes);
+	if (arena == NULL) return false;
+
+	SegSortItem* items = (SegSortItem*) arena;
+	SegSortItem* tmp   = (SegSortItem*) (arena + item_bytes);
+	segment*     stmp  = (segment*)     (arena + 2 * item_bytes);
+
+	if (mode == 1)
+		{
+		for (u32 i = 0; i < n; i++)
+			{
+			u32 us = ((u32)segs[i].s) ^ 0x80000000u;
+			items[i].key = (((u64)(~us)) << 32) | (u64)(u32)segs[i].length;
+			items[i].idx = i;
+			}
+		}
+	else if (mode == 2)
+		{
+		for (u32 i = 0; i < n; i++)
+			{
+			s64 d = (s64) diagNumber (segs[i].pos1, segs[i].pos2);
+			u64 ud = (u64)(d + (1LL << 33));
+			items[i].key = (ud << 30) | (((u64)(u32)segs[i].pos2) >> 2);
+			items[i].idx = i;
+			}
+		}
+	else if (mode == 3)
+		{
+		for (u32 i = 0; i < n; i++)
+			{
+			items[i].key = (((u64)(u32)segs[i].pos1) << 32) | (u64)(u32)segs[i].length;
+			items[i].idx = i;
+			}
+		}
+	else
+		{
+		for (u32 i = 0; i < n; i++)
+			{
+			items[i].key = (((u64)(u32)segs[i].pos2) << 32) | (u64)(u32)segs[i].length;
+			items[i].idx = i;
+			}
+		}
+
+	SegSortItem* src = items;
+	SegSortItem* dst = tmp;
+	for (size_t width = 1; width < (size_t)n; width <<= 1)
+		{
+		for (size_t i = 0; i < (size_t)n; i += (width << 1))
+			{
+			size_t mid = i + width;
+			if (mid >= (size_t)n)
+				{
+				memcpy (dst + i, src + i, ((size_t)n - i) * sizeof(SegSortItem));
+				break;
+				}
+			size_t end = i + (width << 1);
+			if (end > (size_t)n) end = (size_t)n;
+			size_t l = i, r = mid, k = i;
+			while (l < mid && r < end)
+				{
+				u64 kl = src[l].key, kr = src[r].key;
+				int take_l;
+				if (kl != kr)
+					{
+					take_l = (kl < kr);
+					}
+				else
+					{
+					int cmp = qCompare (&segs[src[l].idx], &segs[src[r].idx]);
+					take_l = (cmp < 0) || (cmp == 0 && src[l].idx < src[r].idx);
+					}
+				dst[k++] = take_l ? src[l++] : src[r++];
+				}
+			if (l < mid)
+				memcpy (dst + k, src + l, (mid - l) * sizeof(SegSortItem));
+			else if (r < end)
+				memcpy (dst + k, src + r, (end - r) * sizeof(SegSortItem));
+			}
+		SegSortItem* sw = src;
+		src = dst;
+		dst = sw;
+		}
+
+	for (u32 i = 0; i < n; i++)
+		stmp[i] = segs[src[i].idx];
+	memcpy (segs, stmp, seg_bytes);
+	free (arena);
+	return true;
+	}
+
 void sort_segments
    (segtable*	st,
 	int (*qCompare) (const void* el1, const void* el2))
 	{
+	if (fast_sort_segment_slice (st->seg, st->len, qCompare))
+		return;
 	qsort (st->seg, st->len, sizeof(segment), qCompare);
 	}
 
@@ -1488,6 +1604,8 @@ void sort_some_segments
 	{
 	if (end <= start) return;    // (empty interval)
 	if (end > st->len) return;   // (interval is beyond end of lest)
+	if (fast_sort_segment_slice (st->seg + start, end - start, qCompare))
+		return;
 	qsort (st->seg+start, end-start, sizeof(segment), qCompare);
 	}
 

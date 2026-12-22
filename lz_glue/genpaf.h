@@ -14,6 +14,10 @@
 #include "utilities.h"			// utility stuff
 #include "sequences.h"			// sequence stuff
 #include "edit_script.h"		// alignment edit script stuff
+#include "segment.h"
+
+extern int  (*genpaf_get_threads_fn)(void);
+extern void (*genpaf_parallel_run_fn)(void (*fn)(int tid, int nth, void *arg), void *arg, int nth);
 
 // establish ownership of global variables
 

@@ -148,8 +148,12 @@ void gapped_extend_generic_stats (FILE* f, void (*func) (FILE*, const char*, ...
 //
 //----------
 
+typedef void (*GeParallelRunFn)(void (*fn)(int tid, int nth, void *arg), void *arg, int nth);
+
 void     reduce_to_points     (seq* seq1, seq* seq2, scoreset* scoring,
                                segtable* anchors);
+void     reduce_to_points_mt  (seq* seq1, seq* seq2, scoreset* scoring,
+                               segtable* anchors, GeParallelRunFn run_fn, int nth);
 alignel* gapped_extend        (seq* seq1, u8* rev1, seq* seq2, u8* rev2,
                                int inhibitTrivial,
                                scoreset* scoring, segtable* anchors, tback* tb,
@@ -157,6 +161,16 @@ alignel* gapped_extend        (seq* seq1, u8* rev1, seq* seq2, u8* rev2,
                                sthresh scoreThresh,
                                u64 maxPairedBases,
                                int overlyPairedWarn, int overlyPairedKeep);
+alignel* gapped_extend_mt_exact(seq* seq1, u8* rev1, seq* seq2, u8* rev2,
+                                int inhibitTrivial,
+                                scoreset* scoring, segtable* anchors,
+                                tback* tb, u32 tb_bytes,
+                                int allBounds, score yDrop, int trimToPeak,
+                                sthresh scoreThresh,
+                                u64 maxPairedBases,
+                                int overlyPairedWarn, int overlyPairedKeep,
+                                GeParallelRunFn run_fn, int nth);
+void     gapped_extend_tls_cleanup(void);
 void     free_segment_batches (void);
 tback*   new_traceback        (u32 size);
 void     free_traceback       (tback* tb);

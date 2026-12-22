@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 //-------+---------+---------+---------+---------+---------+---------+--------=
 //
 // File: genpaf.c
@@ -42,6 +43,9 @@
 // alignment counter
 
 static _Thread_local u64 genpafAlignmentNumber;
+
+int  (*genpaf_get_threads_fn)(void) = NULL;
+void (*genpaf_parallel_run_fn)(void (*fn)(int tid, int nth, void *arg), void *arg, int nth) = NULL;
 
 // debugging defines
 
@@ -313,6 +317,55 @@ void print_blast_header
 
 //=== print_genpaf_align_list ===
 
+typedef struct
+	{
+	alignel**		arr;
+	size_t			n;
+	seq*			seq1;
+	seq*			seq2;
+	char*			keys;
+	int				computeId;
+	int				computeCov;
+	int				computeCon;
+	int				computeGap;
+	char*			t_buf[64];
+	size_t			t_len[64];
+	} GenpafMtCtx;
+
+static void genpaf_ascii_mt_worker (int tid, int nth, void* _ctx)
+	{
+	GenpafMtCtx* c = (GenpafMtCtx*) _ctx;
+	size_t b = ((size_t) tid * c->n) / (size_t) nth;
+	size_t e = ((size_t) (tid + 1) * c->n) / (size_t) nth;
+	c->t_buf[tid] = NULL;
+	c->t_len[tid] = 0;
+	if (b >= e) return;
+
+	FILE* mf = open_memstream (&c->t_buf[tid], &c->t_len[tid]);
+	if (mf == NULL) return;
+
+	unspos idNumer = 0, idDenom = 0, covNumer = 0, covDenom = 0;
+	unspos conNumer = 0, conDenom = 0, gapNumer = 0, gapDenom = 0;
+	for (size_t idx = b; idx < e; idx++)
+		{
+		alignel* a = c->arr[idx];
+		if (c->computeId)  alignment_identity   (c->seq1, c->seq2, a, &idNumer,  &idDenom);
+		if (c->computeCov) alignment_coverage   (c->seq1, c->seq2, a, &covNumer, &covDenom);
+		if (c->computeCon) alignment_continuity (                  a, &conNumer, &conDenom);
+		if (c->computeGap) alignment_gap_rate   (                  a, &gapNumer, &gapDenom);
+		print_genpaf_align (mf,
+		                    c->seq1, a->beg1 - 1, a->end1,
+		                    c->seq2, a->beg2 - 1, a->end2,
+		                    a->script, a->s, a->hspId,
+		                    c->keys,
+		                    idNumer,  idDenom,
+		                    covNumer, covDenom,
+		                    conNumer, conDenom,
+		                    gapNumer, gapDenom);
+		}
+	fclose (mf);
+	}
+
 void print_genpaf_align_list
    (FILE*		f,
 	alignel*	alignList,
@@ -327,7 +380,12 @@ void print_genpaf_align_list
 	unspos		conNumer, conDenom;
 	unspos		gapNumer, gapDenom;
 
-	idNumer = idDenom = covNumer = covDenom = 0;
+	if (alignList == NULL) return;
+
+	int nth = (genpaf_get_threads_fn != NULL) ? genpaf_get_threads_fn () : 1;
+	if (nth > 64) nth = 64;
+
+	idNumer = idDenom = covNumer = covDenom = conNumer = conDenom = gapNumer = gapDenom = 0;
 
 	computeId  =  (strchr (keys, genpafIdentity)         != NULL)
 	           || (strchr (keys, genpafIdentityFrac)     != NULL)
@@ -350,6 +408,45 @@ void print_genpaf_align_list
 	           || (strchr (keys, genpafBlastIdentityPct) != NULL);
 
 	computeGap =  (strchr (keys, genpafGapRate)          != NULL);
+
+	/* Fast Path 2: Parallel ASCII PAF/genpaf formatting across all worker threads */
+	if ((nth >= 2) && (genpaf_parallel_run_fn != NULL)
+	 && (strchr (keys, genpafAlignmentNum) == NULL)
+	 && (strchr (keys, genpafAlignmentNumZero) == NULL))
+		{
+		size_t n = 0;
+		for (a = alignList; a != NULL; a = a->next) n++;
+		if (n >= 64u)
+			{
+			alignel** arr = (alignel**) malloc (n * sizeof(alignel*));
+			size_t ix = 0;
+			for (a = alignList; a != NULL; a = a->next) arr[ix++] = a;
+
+			GenpafMtCtx mctx;
+			memset (&mctx, 0, sizeof(mctx));
+			mctx.arr        = arr;
+			mctx.n          = n;
+			mctx.seq1       = seq1;
+			mctx.seq2       = seq2;
+			mctx.keys       = keys;
+			mctx.computeId  = computeId;
+			mctx.computeCov = computeCov;
+			mctx.computeCon = computeCon;
+			mctx.computeGap = computeGap;
+			int use_nth = ((size_t) nth > (n / 16u)) ? (int)(n / 16u) : nth;
+			if (use_nth < 2) use_nth = 2;
+			genpaf_parallel_run_fn (genpaf_ascii_mt_worker, &mctx, use_nth);
+
+			for (int t = 0; t < use_nth; t++)
+				{
+				if ((mctx.t_buf[t] != NULL) && (mctx.t_len[t] > 0))
+					fwrite (mctx.t_buf[t], 1, mctx.t_len[t], f);
+				free (mctx.t_buf[t]);
+				}
+			free (arr);
+			return;
+			}
+		}
 
 	//snoopGenpaf_1;
 

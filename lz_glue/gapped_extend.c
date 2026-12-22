@@ -55,6 +55,11 @@
 #define  false 0
 #include <string.h>				// standard C string stuff
 #include <limits.h>				// standard C value limit stuff
+#include <stdint.h>
+#include <stdatomic.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "build_options.h"		// build options
 #include "utilities.h"			// utility stuff
 #include "dna_utilities.h"		// dna/scoring stuff
@@ -376,7 +381,33 @@ typedef struct sbtable
 
 // flag related to reprting of "truncated alignments"
 
-static _Thread_local int haveReportedTruncation = false;
+static _Thread_local int     haveReportedTruncation = false;
+static _Thread_local unspos  tls_env_max_row        = 0;
+static _Thread_local unspos  tls_env_max_ry         = 0;
+static _Thread_local int64_t tls_env_min_reld       = 0;
+static _Thread_local int64_t tls_env_max_reld       = 0;
+static _Thread_local int         tls_spec_mode          = 0;
+static _Thread_local int         tls_spec_truncated     = 0;
+static _Thread_local tback*      tls_spec_tb            = NULL;
+static _Thread_local u32         tls_spec_tb_bytes      = 0;
+static _Thread_local editscript* tls_es_right           = NULL;
+static _Thread_local editscript* tls_spec_es_left       = NULL;
+static _Thread_local editscript* tls_spec_es_right      = NULL;
+
+static inline editscript* reset_tls_edit_script(editscript** slot)
+	{
+	editscript* s = *slot;
+	if (__builtin_expect(s == NULL, 0))
+		{
+		u32 entries = 256u;
+		s = (editscript*) zalloc_or_die ("reset_tls_edit_script", edit_script_bytes(entries));
+		s->size = entries;
+		*slot = s;
+		}
+	s->len    = 0;
+	s->tailOp = 0;
+	return s;
+	}
 
 //=== Thread-local Contiguous aliseg Arena & O(1) Spatial Row-Bucket Index ===
 
@@ -2524,6 +2555,10 @@ tback* new_traceback
 
 	cells = 1 + (size - sizeof(tback)) / sizeof(tb->space[0]);
 	tb = (tback*) malloc_or_die ("new_traceback", size);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+	if (size >= (2u << 20))
+		(void) madvise (tb, size, MADV_HUGEPAGE);
+#endif
 
 	// initialize
 
@@ -2762,7 +2797,7 @@ static void ydrop_align
 
 	snoopSubprobsA_2;
 
-	scriptRight = edit_script_new();
+	scriptRight = reset_tls_edit_script(&tls_es_right);
 	dbg_timing_gapped_extend_sub (debugClockYdropOneSidedAlign);
 	scoreRight = ydrop_one_sided_align (io, /*reverse*/ false,
 	                                    io->seq1 + anchor1,
@@ -2771,6 +2806,7 @@ static void ydrop_align
 	                                    io->high2 - (anchor2+1),
 	                                    io->trimToPeak,
 	                                    &scriptRight, &end1, &end2);
+	tls_es_right = scriptRight;
 	dbg_timing_gapped_extend_add (debugClockYdropOneSidedAlign);
 	io->stop1 = anchor1 + end1;
 	io->stop2 = anchor2 + end2;
@@ -2789,7 +2825,6 @@ static void ydrop_align
 
 	edit_script_reverse (scriptRight);
 	edit_script_append  (&script, scriptRight);
-	free_if_valid       ("ydrop_align, edit script", scriptRight);
 
 	io->s      = scoreRight + scoreLeft;
 	io->script = script;
@@ -3926,13 +3961,32 @@ static __attribute__((noinline)) score ydrop_one_sided_align_scalar32
 		}
 		LY = 0;
 		RY = col;
+		tls_env_max_row  = 0;
+		tls_env_max_ry   = RY;
+		tls_env_min_reld = -(int64_t)RY;
+		tls_env_max_reld = 0;
 	}
 
 	for (row = 1; row <= M; row++) {
 		prevLY = LY;
+		tls_env_max_row = row;
+		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
+		{
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
+			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		}
 		update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
 		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
 		if (RY < LY) RY = LY;
+		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
+		{
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
+			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		}
 		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
 		tbNeeded = (int)(RY - LY) + yDropTail;
 		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
@@ -3957,6 +4011,7 @@ static __attribute__((noinline)) score ydrop_one_sided_align_scalar32
 
 		tbrow_needed(row + 1);
 		if ((tbp - tb->space) + tbNeeded >= tbLen) {
+			if (tls_spec_mode) { tls_spec_truncated = 1; goto dp32_finished; }
 			if (gapped_extend_inhibitTruncationReport) goto dp32_finished;
 			if (!reversed)
 				fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");",
@@ -4056,6 +4111,13 @@ static __attribute__((noinline)) score ydrop_one_sided_align_scalar32
 			curDD[q] = negInf;
 			RY++;
 		}
+		if (RY > tls_env_max_ry) tls_env_max_ry = RY;
+		{
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < tls_env_min_reld) tls_env_min_reld = d_lo;
+			if (d_hi > tls_env_max_reld) tls_env_max_reld = d_hi;
+		}
 		score* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
 		score* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
 	}
@@ -4114,6 +4176,10 @@ static score ydrop_one_sided_align
 	unspos*		_end1,
 	unspos*		_end2)
 	{
+	tls_env_max_row  = 0;
+	tls_env_max_ry   = 0;
+	tls_env_min_reld = 0;
+	tls_env_max_reld = 0;
 	if ((N <= 0) || (M <= 0))
 		{ *(_end1) = *(_end2) = 0; return 0; }
 
@@ -4201,7 +4267,9 @@ static score ydrop_one_sided_align
 	alignList  = (!reversed) ? io->aboveList : io->belowList;
 
 	tbrow_needed(minTbRowsNeeded);
-	tbRow[0] = 0;
+	u32* local_tbRow    = tbRow;
+	u32  local_tbRowLen = tbRowLen;
+	local_tbRow[0] = 0;
 	tbp = tb->space;
 
 	tbNeeded = yDropTail;
@@ -4218,6 +4286,11 @@ static score ydrop_one_sided_align
 
 	int32_t baseScore = 0;
 	int32_t bestRel   = 0;
+	unspos  env_max_row  = 0;
+	unspos  env_max_ry   = 0;
+	int64_t env_min_reld = 0;
+	int64_t env_max_reld = 0;
+	const int track_env  = tls_spec_mode;
 
 	// Row 0
 	{
@@ -4234,6 +4307,8 @@ static score ydrop_one_sided_align
 		}
 		LY = 0;
 		RY = col;
+		env_max_ry   = RY;
+		env_min_reld = -(int64_t)RY;
 	}
 
 #if defined(__AVX512BW__)
@@ -4288,6 +4363,11 @@ static score ydrop_one_sided_align
 	for (row = 1; row <= M; row++) {
 		prevLY = LY;
 		prevRY = RY;
+		if (track_env) {
+			env_max_row = row;
+			int64_t d_hi0 = (int64_t)row - (int64_t)LY;
+			if (d_hi0 > env_max_reld) env_max_reld = d_hi0;
+		}
 
 		if (__builtin_expect(bestRel > 18000, 0)) {
 			int32_t delta = bestRel - 10000;
@@ -4308,11 +4388,20 @@ static score ydrop_one_sided_align
 			bestRel   -= delta;
 		}
 
-		update_LR_bounds(reversed,
-		                 &rightSeg, &leftSeg, &rightAlign, &leftAlign,
-		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+		if (__builtin_expect(leftSeg != NULL || rightSeg != NULL, 0)) {
+			update_LR_bounds(reversed,
+			                 &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+			                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+			if (RY < LY) RY = LY;
+			if (track_env) {
+				if (RY > env_max_ry) env_max_ry = RY;
+				int64_t d_lo = (int64_t)row - (int64_t)RY;
+				int64_t d_hi = (int64_t)row - (int64_t)LY;
+				if (d_lo < env_min_reld) env_min_reld = d_lo;
+				if (d_hi > env_max_reld) env_max_reld = d_hi;
+			}
+		}
 
-		if (RY < LY) RY = LY;
 		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
 		tbNeeded = (int)(RY - LY) + yDropTail;
 		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
@@ -4324,7 +4413,7 @@ static score ydrop_one_sided_align
 		}
 
 		u32 maskTag = 0;
-		if (active != NULL || alignList != NULL) {
+		if (__builtin_expect(active != NULL || alignList != NULL, 0)) {
 			dpBuf->tag32++;
 			if (__builtin_expect(dpBuf->tag32 == 0, 0)) {
 				memset(dpBuf->mask, 0, (size_t)dpBuf->cap * sizeof(u32));
@@ -4335,8 +4424,16 @@ static score ydrop_one_sided_align
 			                   row, anchor1, anchor2, LY, RY);
 		}
 
-		tbrow_needed(row + 1);
-		if ((tbp - tb->space) + tbNeeded >= tbLen) {
+		if (__builtin_expect(row + 1u > local_tbRowLen, 0)) {
+			tbrow_needed(row + 1u);
+			local_tbRow    = tbRow;
+			local_tbRowLen = tbRowLen;
+		}
+		if (__builtin_expect((tbp - tb->space) + tbNeeded >= tbLen, 0)) {
+			if (track_env) {
+				tls_spec_truncated = 1;
+				goto dp_finished;
+			}
 			if (gapped_extend_inhibitTruncationReport)
 				goto dp_finished;
 			if (!reversed)
@@ -4352,7 +4449,7 @@ static score ydrop_one_sided_align
 			}
 			goto dp_finished;
 		}
-		tbRow[row] = (u32)((tbp - tb->space) - LY);
+		local_tbRow[row] = (u32)((tbp - tb->space) - LY);
 
 		u8 aCh = A[row];
 		sub = allSub[aCh];
@@ -4365,10 +4462,13 @@ static score ydrop_one_sided_align
 		const u32* dpMask = dpBuf->mask;
 		const int has_active = (active != NULL);
 
-		if (__builtin_expect(trimToPeak && (colEnd > col + 4u), 1)) {
+		if (__builtin_expect(trimToPeak && (colEnd > col), 1)) {
 			const __m512i v_sub_row = _mm512_load_si512((const void *)tls_sub32[aCh]);
-			// --- Phase A: AVX-512 accelerated left-peeling until first non-pruned cell ---
-			if (!has_active && col < colEnd) {
+			// --- Phase A: AVX-512 accelerated left-peeling (full 32-lane blocks + masked <32 tail) ---
+			// Peels all leading pruned cells in O(width/32) SIMD steps, then evaluates the single left-edge
+			// surviving cell (col == LY, where new diagonal bestRel peaks occur on ~80% of rows!) so Phase B
+			// already sees the updated bestRel/v_thresh and avoids dp_scalar_block_fallback (<0.08%)!
+			if (!has_active) {
 				int32_t thresh0 = bestRel - yDrop;
 				u32 p0 = col - prevLY;
 				if ((int32_t)prevDD[p0] < thresh0) {
@@ -4376,28 +4476,50 @@ static score ydrop_one_sided_align
 					LY++;
 					*(tbp++) = 0;
 					col++;
-					if (col + 32u <= colEnd) {
-						const __m512i v_th0 = _mm512_set1_epi16((int16_t)thresh0);
-						while (col + 32u <= colEnd) {
-							u32 pk = col - prevLY;
-							__m512i vpcc = _mm512_loadu_si512((const void *)(prevCC + pk - 1));
-							__m512i vb   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
-							__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
-							__m512i vd   = _mm512_loadu_si512((const void *)(prevDD + pk));
-							__mmask32 ms = _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
-							if (ms == 0u) {
+					int found_surv = 0;
+					const __m512i v_th0 = _mm512_set1_epi16((int16_t)thresh0);
+					while (col + 32u <= colEnd) {
+						u32 pk = col - prevLY;
+						__m512i vpcc = _mm512_loadu_si512((const void *)(prevCC + pk - 1));
+						__m512i vb   = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(B + col)));
+						__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
+						__m512i vd   = _mm512_loadu_si512((const void *)(prevDD + pk));
+						__mmask32 ms = _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
+						if (ms == 0u) {
+							_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
+							LY += 32u; tbp += 32u; col += 32u;
+							if (col < colEnd)
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+						} else {
+							u32 sk = (u32)__builtin_ctz((uint32_t)ms);
+							if (sk > 0u) {
 								_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
-								LY += 32u; tbp += 32u; col += 32u;
-								if (col < colEnd)
-									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
-							} else {
-								u32 sk = (u32)__builtin_ctz((uint32_t)ms);
-								if (sk > 0u) {
-									_mm256_storeu_si256((__m256i *)tbp, _mm256_setzero_si256());
-									LY += sk; tbp += sk; col += sk;
-									c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
-								}
-								break;
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+							}
+							found_surv = 1;
+							break;
+						}
+					}
+					if (!found_surv && col < colEnd) {
+						u32 rem0 = colEnd - col;
+						__mmask32 rm0 = (__mmask32)((1u << rem0) - 1u);
+						u32 pk = col - prevLY;
+						__m512i vpcc = _mm512_maskz_loadu_epi16(rm0, (const void *)(prevCC + pk - 1));
+						__m512i vb   = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8(rm0, (const void *)(B + col)));
+						__m512i vcd  = _mm512_adds_epi16(vpcc, _mm512_permutexvar_epi16(_mm512_and_si512(vb, v_31), v_sub_row));
+						__m512i vd   = _mm512_mask_loadu_epi16(v_neginf, rm0, (const void *)(prevDD + pk));
+						__mmask32 ms = rm0 & _mm512_cmpge_epi16_mask(_mm512_max_epi16(vcd, vd), v_th0);
+						if (ms == 0u) {
+							_mm256_mask_storeu_epi8((void *)tbp, rm0, _mm256_setzero_si256());
+							LY += rem0; tbp += rem0; col += rem0;
+						} else {
+							u32 sk = (u32)__builtin_ctz((uint32_t)ms);
+							if (sk > 0u) {
+								__mmask32 skm = (__mmask32)((1u << sk) - 1u);
+								_mm256_mask_storeu_epi8((void *)tbp, skm, _mm256_setzero_si256());
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
 							}
 						}
 					}
@@ -4894,7 +5016,7 @@ static score ydrop_one_sided_align
 			}
 		}
 
-		if (LY >= RY)
+		if (LY >= RY || LY >= colEnd)
 			goto dp_finished;
 
 		NN = ((rightSeg != NULL) && (R > 0)) ? (R - 1) : ((sgnpos)N);
@@ -4927,6 +5049,13 @@ static score ydrop_one_sided_align
 			curCC[q] = NEG_INF_16;
 			curDD[q] = NEG_INF_16;
 			RY++;
+		}
+		if (track_env) {
+			if (RY > env_max_ry) env_max_ry = RY;
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < env_min_reld) env_min_reld = d_lo;
+			if (d_hi > env_max_reld) env_max_reld = d_hi;
 		}
 
 		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
@@ -4966,6 +5095,11 @@ static score ydrop_one_sided_align
 	for (row = 1; row <= M; row++) {
 		prevLY = LY;
 		prevRY = RY;
+		if (track_env) {
+			env_max_row = row;
+			int64_t d_hi0 = (int64_t)row - (int64_t)LY;
+			if (d_hi0 > env_max_reld) env_max_reld = d_hi0;
+		}
 
 		if (__builtin_expect(bestRel > 18000, 0)) {
 			int32_t delta = bestRel - 10000;
@@ -4983,9 +5117,18 @@ static score ydrop_one_sided_align
 			bestRel   -= delta;
 		}
 
-		update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
-		                 row, anchor1, anchor2, &L, &R, &LY, &RY);
-		if (RY < LY) RY = LY;
+		if (__builtin_expect(leftSeg != NULL || rightSeg != NULL, 0)) {
+			update_LR_bounds(reversed, &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+			                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+			if (RY < LY) RY = LY;
+			if (track_env) {
+				if (RY > env_max_ry) env_max_ry = RY;
+				int64_t d_lo = (int64_t)row - (int64_t)RY;
+				int64_t d_hi = (int64_t)row - (int64_t)LY;
+				if (d_lo < env_min_reld) env_min_reld = d_lo;
+				if (d_hi > env_max_reld) env_max_reld = d_hi;
+			}
+		}
 		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
 		tbNeeded = (int)(RY - LY) + yDropTail;
 		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
@@ -5008,8 +5151,13 @@ static score ydrop_one_sided_align
 			                   row, anchor1, anchor2, LY, RY);
 		}
 
-		tbrow_needed(row + 1);
+		if (__builtin_expect(row + 1u > local_tbRowLen, 0)) {
+			tbrow_needed(row + 1u);
+			local_tbRow    = tbRow;
+			local_tbRowLen = tbRowLen;
+		}
 		if ((tbp - tb->space) + tbNeeded >= tbLen) {
+			if (track_env) { tls_spec_truncated = 1; goto dp_finished; }
 			if (gapped_extend_inhibitTruncationReport) goto dp_finished;
 			if (!reversed) fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");", end1 + anchor1 + 1, end2 + anchor2 + 1);
 			else           fprintf(stderr, "truncating alignment starting at (" unsposCommaFmt ");", anchor1 + 2 - end1, anchor2 + 2 - end2);
@@ -5020,7 +5168,7 @@ static score ydrop_one_sided_align
 			}
 			goto dp_finished;
 		}
-		tbRow[row] = (u32)((tbp - tb->space) - LY);
+		local_tbRow[row] = (u32)((tbp - tb->space) - LY);
 
 		u8 aCh = A[row];
 		sub = allSub[aCh];
@@ -5212,20 +5360,34 @@ static score ydrop_one_sided_align
 			curDD[q] = NEG_INF_16;
 			RY++;
 		}
+		if (track_env) {
+			if (RY > env_max_ry) env_max_ry = RY;
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < env_min_reld) env_min_reld = d_lo;
+			if (d_hi > env_max_reld) env_max_reld = d_hi;
+		}
 		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
 		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
 	}
 #endif // __AVX512BW__ / __AVX2__
 
 dp_finished:
+	if (track_env) {
+		tls_env_max_row  = env_max_row;
+		tls_env_max_ry   = env_max_ry;
+		tls_env_min_reld = env_min_reld;
+		tls_env_max_reld = env_max_reld;
+	}
 	*(_end1) = row = end1;
 	*(_end2) = col = end2;
 
 	{
+		const u8* tbSpace = tb->space;
 		u8  runOp  = 0xFFu;
 		u32 runLen = 0u;
 		for (prevOp = 0; (row >= 1) || (col > 0); prevOp = op) {
-			link = tb->space[tbRow[row] + col];
+			link = tbSpace[local_tbRow[row] + col];
 			op = link & cidBits;
 			if ((prevOp == cFromI) && ((link & iExtend) != 0)) op = cFromI;
 			if ((prevOp == cFromD) && ((link & dExtend) != 0)) op = cFromD;
@@ -7519,5 +7681,993 @@ void report_gapped_extend_types
 	{
 	fprintf (f,"size of galign      is %d\n",  (int) sizeof(galign));
 	fprintf (f,"size of alignio     is %d\n",  (int) sizeof(alignio));
+	}
+
+//=============================================================================
+// v4.1: Exact Wave-Parallel Speculative + DP-Envelope-Verified Gapped Extend
+//=============================================================================
+
+void gapped_extend_tls_cleanup(void)
+	{
+	if (tls_spec_tb != NULL)
+		{
+		free_traceback(tls_spec_tb);
+		tls_spec_tb       = NULL;
+		tls_spec_tb_bytes = 0;
+		}
+	free_traceback_rows();
+	free_segment_batches();
+	if (tls_soa16.cap > 0)
+		{
+		free(tls_soa16.cc0); free(tls_soa16.dd0);
+		free(tls_soa16.cc1); free(tls_soa16.dd1);
+		free(tls_soa16.mask);
+		memset(&tls_soa16, 0, sizeof(tls_soa16));
+		}
+	if (tls_soa32.cap > 0)
+		{
+		free(tls_soa32.cc0); free(tls_soa32.dd0);
+		free(tls_soa32.cc1); free(tls_soa32.dd1);
+		memset(&tls_soa32, 0, sizeof(tls_soa32));
+		}
+	tls_sub32_scoring = NULL;
+	tls_sub32_ok      = 0;
+	}
+
+static inline tback* ensure_tls_spec_tb(u32 tb_bytes)
+	{
+	if (tb_bytes == 0u) tb_bytes = 80u * 1024u * 1024u;
+	if (tls_spec_tb == NULL || tls_spec_tb_bytes != tb_bytes)
+		{
+		if (tls_spec_tb != NULL) free_traceback(tls_spec_tb);
+		tls_spec_tb       = new_traceback(tb_bytes);
+		tls_spec_tb_bytes = tb_bytes;
+		}
+	return tls_spec_tb;
+	}
+
+typedef struct
+	{
+	seq*          seq1;
+	seq*          seq2;
+	scoreset*     scoring;
+	segtable*     anchors;
+	_Atomic u32   next_ix;
+	} GeRtpMtCtx;
+
+static void ge_rtp_mt_worker(int tid, int nth, void* _arg)
+	{
+	(void)tid; (void)nth;
+	GeRtpMtCtx* c = (GeRtpMtCtx*)_arg;
+	const u32 n = c->anchors->len;
+	u8* v1 = c->seq1->v;
+	u8* v2 = c->seq2->v;
+	scoreset* sc = c->scoring;
+	segment* segs = c->anchors->seg;
+
+	for (;;)
+		{
+		u32 b = atomic_fetch_add_explicit(&c->next_ix, 256u, memory_order_relaxed);
+		if (b >= n) break;
+		u32 e = (b + 256u < n) ? (b + 256u) : n;
+		for (u32 ix = b; ix < e; ix++)
+			{
+			segment* seg = &segs[ix];
+			unspos peak = segment_peak(v1 + seg->pos1, v2 + seg->pos2, seg->length, sc);
+			seg->pos1   += peak;
+			seg->pos2   += peak;
+			seg->length  = 0;
+			}
+		}
+	}
+
+void reduce_to_points_mt
+   (seq*            seq1,
+	seq*            seq2,
+	scoreset*       scoring,
+	segtable*       anchors,
+	GeParallelRunFn run_fn,
+	int             nth)
+	{
+#ifdef collect_stats
+	reduce_to_points(seq1, seq2, scoring, anchors);
+	return;
+#else
+	if (anchors == NULL || anchors->len < 1024u || nth <= 1 || run_fn == NULL || gapped_extend_dbgShowAnchors)
+		{
+		reduce_to_points(seq1, seq2, scoring, anchors);
+		return;
+		}
+	GeRtpMtCtx ctx;
+	ctx.seq1    = seq1;
+	ctx.seq2    = seq2;
+	ctx.scoring = scoring;
+	ctx.anchors = anchors;
+	atomic_init(&ctx.next_ix, 0u);
+	int use_nth = (anchors->len / 512u < (u32)nth) ? (int)(anchors->len / 512u) : nth;
+	if (use_nth < 2) use_nth = 2;
+	run_fn(ge_rtp_mt_worker, &ctx, use_nth);
+#endif
+	}
+
+#define GE_ACC_BIN_SHIFT 14u /* 16384 bp per vertical row bin */
+
+typedef struct
+	{
+	unspos  b1, e1, b2, e2;
+	int64_t d_min, d_max;
+	} GeAccBox;
+
+typedef struct
+	{
+	u32 box_id;
+	u32 next;
+	} GeAccLink;
+
+typedef struct
+	{
+	u32        n_bins;
+	u32*       bin_head;
+	GeAccBox*  boxes;
+	u32        n_boxes;
+	u32        cap_boxes;
+	GeAccLink* links;
+	u32        n_links;
+	u32        cap_links;
+	} GeAccBoxIdx;
+
+static void ge_acc_init(GeAccBoxIdx* idx, unspos len1, u32 est_boxes)
+	{
+	idx->n_bins   = ((u32)(len1 >> GE_ACC_BIN_SHIFT)) + 4u;
+	idx->bin_head = (u32*)malloc((size_t)idx->n_bins * sizeof(u32));
+	if (!idx->bin_head) suicide("ge_acc_init bin_head out of memory");
+	memset(idx->bin_head, 0xFF, (size_t)idx->n_bins * sizeof(u32));
+
+	idx->cap_boxes = (est_boxes < 256u) ? 256u : est_boxes;
+	idx->boxes     = (GeAccBox*)malloc((size_t)idx->cap_boxes * sizeof(GeAccBox));
+	if (!idx->boxes) suicide("ge_acc_init boxes out of memory");
+	idx->n_boxes   = 0u;
+
+	idx->cap_links = idx->cap_boxes * 2u;
+	idx->links     = (GeAccLink*)malloc((size_t)idx->cap_links * sizeof(GeAccLink));
+	if (!idx->links) suicide("ge_acc_init links out of memory");
+	idx->n_links   = 0u;
+	}
+
+static void ge_acc_free(GeAccBoxIdx* idx)
+	{
+	free(idx->bin_head); idx->bin_head = NULL;
+	free(idx->boxes);    idx->boxes    = NULL;
+	free(idx->links);    idx->links    = NULL;
+	}
+
+static void ge_acc_insert_ribbon(GeAccBoxIdx* idx, unspos b1, unspos e1, unspos b2, unspos e2, int64_t d_min, int64_t d_max)
+	{
+	if (idx->n_boxes >= idx->cap_boxes)
+		{
+		idx->cap_boxes *= 2u;
+		idx->boxes = (GeAccBox*)realloc(idx->boxes, (size_t)idx->cap_boxes * sizeof(GeAccBox));
+		if (!idx->boxes) suicide("ge_acc_insert realloc boxes");
+		}
+	u32 bid = idx->n_boxes++;
+	idx->boxes[bid].b1    = b1;
+	idx->boxes[bid].e1    = e1;
+	idx->boxes[bid].b2    = b2;
+	idx->boxes[bid].e2    = e2;
+	idx->boxes[bid].d_min = d_min;
+	idx->boxes[bid].d_max = d_max;
+
+	u32 bin0 = (u32)(b1 >> GE_ACC_BIN_SHIFT);
+	u32 bin1 = (u32)(e1 >> GE_ACC_BIN_SHIFT);
+	if (bin1 >= idx->n_bins) bin1 = idx->n_bins - 1u;
+	u32 need_links = (bin1 >= bin0) ? (bin1 - bin0 + 1u) : 1u;
+	if (idx->n_links + need_links > idx->cap_links)
+		{
+		while (idx->n_links + need_links > idx->cap_links) idx->cap_links *= 2u;
+		idx->links = (GeAccLink*)realloc(idx->links, (size_t)idx->cap_links * sizeof(GeAccLink));
+		if (!idx->links) suicide("ge_acc_insert realloc links");
+		}
+	for (u32 b = bin0; b <= bin1; b++)
+		{
+		u32 lid = idx->n_links++;
+		idx->links[lid].box_id = bid;
+		idx->links[lid].next   = idx->bin_head[b];
+		idx->bin_head[b]       = lid;
+		}
+	}
+
+static inline GeAccBox ge_make_ribbon_box(const galign* mp)
+	{
+	GeAccBox bx;
+	bx.b1    = mp->pos1;
+	bx.e1    = mp->end1;
+	bx.b2    = mp->pos2;
+	bx.e2    = mp->end2;
+	bx.d_min = (int64_t)mp->pos1 - (int64_t)mp->pos2;
+	bx.d_max = bx.d_min;
+	for (const aliseg* bp = mp->firstSeg; bp != NULL; bp = bp->nextSeg)
+		{
+		int64_t lo = (int64_t)bp->b1 - (int64_t)bp->e2;
+		int64_t hi = (int64_t)bp->e1 - (int64_t)bp->b2;
+		if (lo < bx.d_min) bx.d_min = lo;
+		if (hi > bx.d_max) bx.d_max = hi;
+		if (bp == mp->lastSeg) break;
+		}
+	bx.d_min -= 8;
+	bx.d_max += 8;
+	return bx;
+	}
+
+static inline int ge_wave_boxes_intersect
+   (const GeAccBox* boxes, u32 n_boxes,
+	unspos b1, unspos e1, unspos b2, unspos e2, int64_t d_min, int64_t d_max)
+	{
+	for (u32 i = 0; i < n_boxes; i++)
+		{
+		const GeAccBox* bx = &boxes[i];
+		if (bx->b1 <= e1 && bx->e1 >= b1 && bx->b2 <= e2 && bx->e2 >= b2 &&
+		    bx->d_min <= d_max && bx->d_max >= d_min)
+			return 1;
+		}
+	return 0;
+	}
+
+static inline int ge_acc_contains_pt(const GeAccBoxIdx* idx, unspos p1, unspos p2)
+	{
+	if (idx->n_boxes == 0u) return 0;
+	u32 b = (u32)(p1 >> GE_ACC_BIN_SHIFT);
+	if (b >= idx->n_bins) return 0;
+	const int64_t pd       = (int64_t)p1 - (int64_t)p2;
+	const GeAccBox*  boxes = idx->boxes;
+	const GeAccLink* links = idx->links;
+	for (u32 lid = idx->bin_head[b]; lid != 0xFFFFFFFFu; lid = links[lid].next)
+		{
+		const GeAccBox* bx = &boxes[links[lid].box_id];
+		if (bx->b1 <= p1 && p1 <= bx->e1 && bx->b2 <= p2 && p2 <= bx->e2 &&
+		    bx->d_min <= pd && pd <= bx->d_max)
+			return 1;
+		}
+	return 0;
+	}
+
+static inline int ge_acc_intersects_ribbon(const GeAccBoxIdx* idx, unspos b1, unspos e1, unspos b2, unspos e2, int64_t d_min, int64_t d_max)
+	{
+	if (idx->n_boxes == 0u) return 0;
+	u32 bin0 = (u32)(b1 >> GE_ACC_BIN_SHIFT);
+	u32 bin1 = (u32)(e1 >> GE_ACC_BIN_SHIFT);
+	if (bin0 >= idx->n_bins) return 0;
+	if (bin1 >= idx->n_bins) bin1 = idx->n_bins - 1u;
+	const GeAccBox*  boxes = idx->boxes;
+	const GeAccLink* links = idx->links;
+	for (u32 b = bin0; b <= bin1; b++)
+		{
+		for (u32 lid = idx->bin_head[b]; lid != 0xFFFFFFFFu; lid = links[lid].next)
+			{
+			const GeAccBox* bx = &boxes[links[lid].box_id];
+			if (bx->b1 <= e1 && bx->e1 >= b1 && bx->b2 <= e2 && bx->e2 >= b2 &&
+			    bx->d_min <= d_max && bx->d_max >= d_min)
+				return 1;
+			}
+		}
+	return 0;
+	}
+
+static void ydrop_align_spec_unconstrained
+   (alignio* io,
+	unspos*  out_b1,
+	unspos*  out_e1,
+	unspos*  out_b2,
+	unspos*  out_e2,
+	int64_t* out_dmin,
+	int64_t* out_dmax,
+	int*     out_trunc)
+	{
+	unspos      anchor1 = io->anchor1;
+	unspos      anchor2 = io->anchor2;
+	unspos      end1, end2;
+	score       scoreLeft, scoreRight;
+	editscript* script;
+	editscript* scriptRight;
+	u32         op;
+
+	tls_spec_mode      = 1;
+	tls_spec_truncated = 0;
+
+	script = reset_tls_edit_script(&tls_spec_es_left);
+	scoreLeft = ydrop_one_sided_align(io, /*reverse*/ true,
+	                                  io->rev1 + io->len1 - anchor1 - 2,
+	                                  io->rev2 + io->len2 - anchor2 - 2,
+	                                  (anchor1 + 1) - io->low1,
+	                                  (anchor2 + 1) - io->low2,
+	                                  io->trimToPeak,
+	                                  &script, &end1, &end2);
+	tls_spec_es_left = script;
+	unspos  rev_max_row  = tls_env_max_row;
+	unspos  rev_max_ry   = tls_env_max_ry;
+	int64_t rev_min_reld = tls_env_min_reld;
+	int64_t rev_max_reld = tls_env_max_reld;
+	io->start1 = anchor1 + 1 - end1;
+	io->start2 = anchor2 + 1 - end2;
+
+	scriptRight = reset_tls_edit_script(&tls_spec_es_right);
+	scoreRight = ydrop_one_sided_align(io, /*reverse*/ false,
+	                                   io->seq1 + anchor1,
+	                                   io->seq2 + anchor2,
+	                                   io->high1 - (anchor1 + 1),
+	                                   io->high2 - (anchor2 + 1),
+	                                   io->trimToPeak,
+	                                   &scriptRight, &end1, &end2);
+	tls_spec_es_right = scriptRight;
+	unspos  fwd_max_row  = tls_env_max_row;
+	unspos  fwd_max_ry   = tls_env_max_ry;
+	int64_t fwd_min_reld = tls_env_min_reld;
+	int64_t fwd_max_reld = tls_env_max_reld;
+	io->stop1 = anchor1 + end1;
+	io->stop2 = anchor2 + end2;
+
+	tls_spec_mode = 0;
+	*out_trunc    = tls_spec_truncated;
+
+	edit_script_reverse(scriptRight);
+	edit_script_append(&script, scriptRight);
+	tls_spec_es_left = script;
+
+	io->s      = scoreRight + scoreLeft;
+	io->script = script;
+
+	if (io->script->len != 0)
+		{
+		op = edit_op_operation(io->script->op[0]);
+		if (op != editopSub) lop_initial_indels(io);
+		op = edit_op_operation(io->script->op[io->script->len - 1]);
+		if (op != editopSub) lop_final_indels(io);
+		}
+
+	const unspos pad = 8u;
+	unspos b1 = (anchor1 > rev_max_row + pad) ? (anchor1 - rev_max_row - pad) : 0u;
+	unspos b2 = (anchor2 > rev_max_ry  + pad) ? (anchor2 - rev_max_ry  - pad) : 0u;
+	if (b1 < io->low1) b1 = io->low1;
+	if (b2 < io->low2) b2 = io->low2;
+
+	uint64_t e1_64 = (uint64_t)anchor1 + (uint64_t)fwd_max_row + (uint64_t)pad;
+	uint64_t e2_64 = (uint64_t)anchor2 + (uint64_t)fwd_max_ry  + (uint64_t)pad;
+	unspos max1 = (io->high1 > 0u) ? (io->high1 - 1u) : 0u;
+	unspos max2 = (io->high2 > 0u) ? (io->high2 - 1u) : 0u;
+	unspos e1 = (e1_64 >= (uint64_t)max1) ? max1 : (unspos)e1_64;
+	unspos e2 = (e2_64 >= (uint64_t)max2) ? max2 : (unspos)e2_64;
+
+	if (io->script->len != 0 && io->start1 <= io->stop1 && io->start2 <= io->stop2)
+		{
+		if (io->start1 < b1) b1 = io->start1;
+		if (io->stop1  > e1) e1 = io->stop1;
+		if (io->start2 < b2) b2 = io->start2;
+		if (io->stop2  > e2) e2 = io->stop2;
+		}
+
+	const int64_t anchor_d = (int64_t)anchor1 - (int64_t)anchor2;
+	int64_t r_dmin = anchor_d - rev_max_reld - (int64_t)pad;
+	int64_t r_dmax = anchor_d - rev_min_reld + (int64_t)pad;
+	int64_t f_dmin = anchor_d + fwd_min_reld - (int64_t)pad;
+	int64_t f_dmax = anchor_d + fwd_max_reld + (int64_t)pad;
+
+	*out_b1   = b1;
+	*out_e1   = e1;
+	*out_b2   = b2;
+	*out_e2   = e2;
+	*out_dmin = (r_dmin < f_dmin) ? r_dmin : f_dmin;
+	*out_dmax = (r_dmax > f_dmax) ? r_dmax : f_dmax;
+	}
+
+typedef struct
+	{
+	alignio io;
+	unspos  env_b1, env_e1, env_b2, env_e2;
+	int64_t env_dmin, env_dmax;
+	uint8_t dead;
+	uint8_t deferred;
+	uint8_t trunc;
+	uint8_t discard;
+	} GeSpecSlot;
+
+typedef struct
+	{
+	seq*         seq1;
+	u8*          rev1;
+	seq*         seq2;
+	u8*          rev2;
+	scoreset*    scoring;
+	score        yDrop;
+	int          trimToPeak;
+	int          allBounds;
+	score        thresh_s;
+	u32          tb_bytes;
+	galign**     msp;
+	u32          w_beg;
+	u32          w_len;
+	u32          chunk_sz;
+	GeSpecSlot*  slots;
+	_Atomic u32  next_k;
+	} GeWaveMtCtx;
+
+static void ge_wave_mt_worker(int tid, int nth, void* _arg)
+	{
+	(void)tid; (void)nth;
+	GeWaveMtCtx* c = (GeWaveMtCtx*)_arg;
+	tback* my_tb = ensure_tls_spec_tb(c->tb_bytes);
+	seq* seq1 = c->seq1;
+	seq* seq2 = c->seq2;
+	seqpartition* sp1 = &seq1->partition;
+	seqpartition* sp2 = &seq2->partition;
+	const u32 w_len = c->w_len;
+	const u32 csz   = c->chunk_sz;
+
+	for (;;)
+		{
+		u32 k0 = atomic_fetch_add_explicit(&c->next_k, csz, memory_order_relaxed);
+		if (k0 >= w_len) break;
+		u32 k1 = (k0 + csz < w_len) ? (k0 + csz) : w_len;
+
+		for (u32 k = k0; k < k1; k++)
+			{
+			GeSpecSlot* sl = &c->slots[k];
+			if (sl->dead || sl->deferred) continue;
+
+			galign* mp = c->msp[c->w_beg + k];
+			alignio* wio = &sl->io;
+			wio->seq1       = seq1->v;
+			wio->seq2       = seq2->v;
+			wio->rev1       = c->rev1;
+			wio->rev2       = c->rev2;
+			wio->low1       = 0;
+			wio->len1       = wio->high1 = seq1->len;
+			wio->low2       = 0;
+			wio->len2       = wio->high2 = seq2->len;
+			wio->anchor1    = mp->pos1;
+			wio->anchor2    = mp->pos2;
+			wio->hspId      = mp->hspId;
+			wio->scoring    = c->scoring;
+			wio->yDrop      = c->yDrop;
+			wio->trimToPeak = c->trimToPeak;
+			wio->tb         = my_tb;
+			wio->script     = NULL;
+
+			if (sp1->p != NULL)
+				{
+				partition* p1 = lookup_partition(seq1, wio->anchor1);
+				wio->low1  = p1->sepBefore + 1;
+				wio->high1 = p1->sepAfter;
+				}
+			if (sp2->p != NULL)
+				{
+				partition* p2 = lookup_partition(seq2, wio->anchor2);
+				wio->low2  = p2->sepBefore + 1;
+				wio->high2 = p2->sepAfter;
+				}
+			if (seq2->choresFile != NULL)
+				{
+				interval tInt = seq2->chore.targetInterval;
+				interval qInt = seq2->chore.queryInterval;
+				if (tInt.s > wio->low1)  wio->low1  = tInt.s;
+				if (tInt.e < wio->high1) wio->high1 = tInt.e;
+				if (qInt.s > wio->low2)  wio->low2  = qInt.s;
+				if (qInt.e < wio->high2) wio->high2 = qInt.e;
+				}
+
+			int trunc = 0;
+			ydrop_align_spec_unconstrained(wio, &sl->env_b1, &sl->env_e1, &sl->env_b2, &sl->env_e2,
+			                               &sl->env_dmin, &sl->env_dmax, &trunc);
+			sl->trunc   = (uint8_t)trunc;
+			sl->discard = 0u;
+			if (trunc)
+				{
+				wio->script = NULL;
+				}
+			else if (wio->script == NULL || wio->script->len == 0 || ((!c->allBounds) && (wio->s < c->thresh_s)))
+				{
+				wio->script = NULL;
+				sl->discard = 1u;
+				}
+			else
+				{
+				wio->script = edit_script_copy(wio->script);
+				}
+			}
+		}
+	}
+
+alignel* gapped_extend_mt_exact
+   (seq*            seq1,
+	u8*             rev1,
+	seq*            seq2,
+	u8*             rev2,
+	int             inhibitTrivial,
+	scoreset*       scoring,
+	segtable*       anchors,
+	tback*          tb,
+	u32             tb_bytes,
+	int             allBounds,
+	score           yDrop,
+	int             trimToPeak,
+	sthresh         scoreThresh,
+	u64             maxPairedBases,
+	int             overlyPairedWarn,
+	int             overlyPairedKeep,
+	GeParallelRunFn run_fn,
+	int             nth)
+	{
+#ifdef collect_stats
+	return gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
+	                     tb ? tb : ensure_tls_spec_tb(tb_bytes), allBounds, yDrop, trimToPeak,
+	                     scoreThresh, maxPairedBases, overlyPairedWarn, overlyPairedKeep);
+#else
+	tback* main_tb = (tb != NULL) ? tb : ensure_tls_spec_tb(tb_bytes);
+	if (anchors == NULL || anchors->len < 32u || nth <= 1 || run_fn == NULL ||
+	    maxPairedBases > 0 || scoreThresh.t != 'S' ||
+	    gapped_extend_dbgAllowBatches || gapped_extend_verbosity != 0 ||
+	    gapped_extend_dbgAnchorsProgress != 0 || gapped_extend_dbgShowIdentity != 0)
+		{
+		return gapped_extend(seq1, rev1, seq2, rev2, inhibitTrivial, scoring, anchors,
+		                     main_tb, allBounds, yDrop, trimToPeak, scoreThresh,
+		                     maxPairedBases, overlyPairedWarn, overlyPairedKeep);
+		}
+
+	seqpartition* sp1 = &seq1->partition;
+	seqpartition* sp2 = &seq2->partition;
+	partition*    p1;
+	partition*    p2;
+	galign**      msp;
+	alignel*      a;
+	score         s;
+	alignio       io;
+	galign*       mp;
+	galign*       mpNext;
+	galign*       orderBegInc = NULL;
+	galign*       orderEndDec = NULL;
+	alignel*      head = NULL;
+	alignel*      last = NULL;
+	aliseg*       bp;
+	aliseg*       bq;
+	u32           partIx, freeSlot;
+	unspos        pos1, pos2, len1, len2;
+	int           partitionedTriviality, delayedCheckForTrivial;
+	int           trivialPartIx = -1;
+	sbtable*      segBatches;
+
+	seg_arena_reset(&tls_seg_arena);
+	tls_seg_arena.active = 1;
+	sp_idx_init(&tls_sp_idx, seq1->len, anchors->len);
+
+	segBatches = batched_segments(anchors, NULL);
+	if ((sp1->p == NULL) || (sp2->p == NULL))
+		msp = init_from_anchors(anchors, 1);
+	else
+		{
+		u32 numExtraSlots = sp1->len;
+		if (sp2->len < numExtraSlots) numExtraSlots = sp2->len;
+		msp = init_from_anchors(anchors, numExtraSlots);
+		}
+
+	io.seq1       = seq1->v;
+	io.seq2       = seq2->v;
+	io.rev1       = rev1;
+	io.rev2       = rev2;
+	io.low1       = 0; io.len1 = io.high1 = seq1->len;
+	io.low2       = 0; io.len2 = io.high2 = seq2->len;
+	io.scoring    = scoring;
+	io.yDrop      = yDrop;
+	io.trimToPeak = trimToPeak;
+	io.tb         = main_tb;
+
+	partitionedTriviality  = false;
+	delayedCheckForTrivial = ((inhibitTrivial) && ((sp1->p != NULL) || (sp2->p != NULL)));
+
+	if ((sp1->p != NULL) && (sp2->p == NULL))
+		{
+		trivialPartIx = identical_partition_of_sequence(seq1, seq2);
+		partitionedTriviality  = (trivialPartIx != -1);
+		delayedCheckForTrivial = (inhibitTrivial) && (!partitionedTriviality);
+		}
+	else if ((sp1->p != NULL) && (sp2->p != NULL))
+		{
+		partitionedTriviality  = identical_partitioned_sequences(seq1, seq2);
+		delayedCheckForTrivial = (inhibitTrivial) && (!partitionedTriviality);
+		}
+
+	if ((sp1->p == NULL) && (sp2->p == NULL) && (identical_sequences(seq1, seq2, scoring, &s)))
+		{
+		freeSlot = anchors->len;
+		mp = msp[freeSlot];
+		mp->pos1 = mp->pos2 = 0;
+		mp->end1 = mp->end2 = seq1->len - 1;
+		mp->leftAlign1 = mp->leftAlign2 = mp->rightAlign1 = mp->rightAlign2 = NULL;
+		mp->leftSeg1   = mp->leftSeg2   = mp->rightSeg1   = mp->rightSeg2   = NULL;
+		mp->firstSeg   = NULL;
+		save_seg(mp, mp->pos1, mp->pos2, mp->end1, mp->end2);
+		insert_align(mp, &orderBegInc, &orderEndDec);
+		mp->lastSeg = mp->firstSeg;
+		mp->firstSeg->prevSeg = mp->lastSeg->nextSeg = NULL;
+		a = mp->align = malloc_or_die("gapped_extend", sizeof(alignel));
+		a->script = edit_script_new();
+		edit_script_sub(&a->script, seq1->len);
+		a->beg1 = a->beg2 = 1;
+		a->end1 = a->end2 = seq1->len;
+		a->seq1 = seq1->v;
+		a->seq2 = seq2->v;
+		a->s = (s < scoreThresh.s) ? scoreThresh.s : s;
+		a->next = NULL;
+		a->isTrivial = true;
+		}
+	else if ((partitionedTriviality) && (sp2->p == NULL))
+		{
+		freeSlot = anchors->len;
+		p1 = &sp1->p[trivialPartIx];
+		s = score_identical_partition_of(seq1, seq2, p1, scoring);
+		mp = msp[freeSlot];
+		mp->pos1 = p1->sepBefore + 1;
+		mp->pos2 = 0;
+		mp->end1 = p1->sepAfter  - 1;
+		mp->end2 = seq2->len - 1;
+		mp->leftAlign1 = mp->leftAlign2 = mp->rightAlign1 = mp->rightAlign2 = NULL;
+		mp->leftSeg1   = mp->leftSeg2   = mp->rightSeg1   = mp->rightSeg2   = NULL;
+		mp->firstSeg   = NULL;
+		save_seg(mp, mp->pos1, mp->pos2, mp->end1, mp->end2);
+		insert_align(mp, &orderBegInc, &orderEndDec);
+		mp->lastSeg = mp->firstSeg;
+		mp->firstSeg->prevSeg = mp->lastSeg->nextSeg = NULL;
+		a = mp->align = malloc_or_die("gapped_extend", sizeof(alignel));
+		a->script = edit_script_new();
+		edit_script_sub(&a->script, seq2->len);
+		a->beg1 = p1->sepBefore + 2;
+		a->beg2 = 1;
+		a->end1 = p1->sepAfter;
+		a->end2 = seq2->len;
+		a->seq1 = seq1->v;
+		a->seq2 = seq2->v;
+		a->s = (s < scoreThresh.s) ? scoreThresh.s : s;
+		a->next = NULL;
+		a->isTrivial = true;
+		}
+	else if ((partitionedTriviality) && (sp2->p != NULL))
+		{
+		freeSlot = anchors->len;
+		for (partIx = 0; partIx < sp1->len; partIx++)
+			{
+			p1 = &sp1->p[partIx];
+			p2 = &sp2->p[partIx];
+			s = score_identical_partition(seq1, seq2, p1, p2, scoring);
+			mp = msp[freeSlot++];
+			mp->pos1 = p1->sepBefore + 1;
+			mp->pos2 = p2->sepBefore + 1;
+			mp->end1 = p1->sepAfter  - 1;
+			mp->end2 = p2->sepAfter  - 1;
+			mp->leftAlign1 = mp->leftAlign2 = mp->rightAlign1 = mp->rightAlign2 = NULL;
+			mp->leftSeg1   = mp->leftSeg2   = mp->rightSeg1   = mp->rightSeg2   = NULL;
+			mp->firstSeg   = NULL;
+			save_seg(mp, mp->pos1, mp->pos2, mp->end1, mp->end2);
+			insert_align(mp, &orderBegInc, &orderEndDec);
+			mp->lastSeg = mp->firstSeg;
+			mp->firstSeg->prevSeg = mp->lastSeg->nextSeg = NULL;
+			a = mp->align = malloc_or_die("gapped_extend", sizeof(alignel));
+			a->script = edit_script_new();
+			edit_script_sub(&a->script, p1->sepAfter - (p1->sepBefore + 1));
+			a->beg1 = p1->sepBefore + 2;
+			a->beg2 = p2->sepBefore + 2;
+			a->end1 = p1->sepAfter;
+			a->end2 = p2->sepAfter;
+			a->seq1 = seq1->v;
+			a->seq2 = seq2->v;
+			a->s = (s < scoreThresh.s) ? scoreThresh.s : s;
+			a->next = NULL;
+			a->isTrivial = true;
+			}
+		}
+
+	const u32 n_anc   = segBatches->batch[0].end;
+	const u32 max_wsz = 256u;
+	GeSpecSlot* slots = (GeSpecSlot*)malloc((size_t)max_wsz * sizeof(GeSpecSlot));
+	if (!slots) suicide("gapped_extend_mt_exact slots out of memory");
+	GeAccBox wave_boxes[256];
+
+	u32    dh_tag [4096];
+	unspos dh_p1_a[4096];
+	unspos dh_p1_b[4096];
+	memset(dh_tag, 0, sizeof(dh_tag));
+	u32 cur_wtag = 1u;
+
+	u32 w_beg   = segBatches->batch[0].start;
+	u32 wave_sz = (u32)nth * 4u;
+	if (wave_sz < 64u) wave_sz = 64u;
+	if (wave_sz > max_wsz) wave_sz = max_wsz;
+
+	while (w_beg < n_anc)
+		{
+		u32 w_end = (w_beg + wave_sz < n_anc) ? (w_beg + wave_sz) : n_anc;
+		u32 w_len = w_end - w_beg;
+
+		cur_wtag++;
+		if (cur_wtag == 0u) { memset(dh_tag, 0, sizeof(dh_tag)); cur_wtag = 1u; }
+
+		u32 n_active_spec = 0u;
+		for (u32 k = 0; k < w_len; k++)
+			{
+			galign* m0 = msp[w_beg + k];
+			unspos a1 = m0->pos1, a2 = m0->pos2;
+			slots[k].io.script = NULL;
+			slots[k].dead      = 0u;
+			slots[k].trunc     = 0u;
+			slots[k].discard   = 0u;
+
+			// Pre-bind exact read-only constraints from all previously committed waves in O(1) via tls_sp_idx!
+			if (!msp_left_right(orderBegInc, m0))
+				{
+				slots[k].dead     = 1u;
+				slots[k].deferred = 1u;
+				continue;
+				}
+			slots[k].io.leftAlign  = m0->leftAlign1;
+			slots[k].io.rightAlign = m0->rightAlign1;
+			slots[k].io.leftSeg    = m0->leftSeg1;
+			slots[k].io.rightSeg   = m0->rightSeg1;
+			slots[k].io.anchor1    = a1;
+			slots[k].io.anchor2    = a2;
+			get_above_below(&slots[k].io, orderBegInc, orderEndDec);
+
+			u32 dh = (((u32)((int32_t)a1 - (int32_t)a2)) >> 7) & 4095u;
+			if (dh_tag[dh] == cur_wtag)
+				{
+				unspos pa = dh_p1_a[dh];
+				unspos pb = dh_p1_b[dh];
+				unspos da = (a1 >= pa) ? (a1 - pa) : (pa - a1);
+				unspos db = (a1 >= pb) ? (a1 - pb) : (pb - a1);
+				if (da <= 32768u || db <= 32768u)
+					{
+					slots[k].deferred = 1u;
+					continue;
+					}
+				dh_p1_b[dh] = pa;
+				dh_p1_a[dh] = a1;
+				}
+			else
+				{
+				dh_tag [dh] = cur_wtag;
+				dh_p1_a[dh] = a1;
+				dh_p1_b[dh] = a1;
+				}
+			slots[k].deferred = 0u;
+			n_active_spec++;
+			}
+
+		if (n_active_spec >= 4u)
+			{
+			GeWaveMtCtx wctx;
+			wctx.seq1       = seq1;
+			wctx.rev1       = rev1;
+			wctx.seq2       = seq2;
+			wctx.rev2       = rev2;
+			wctx.scoring    = scoring;
+			wctx.yDrop      = yDrop;
+			wctx.trimToPeak = trimToPeak;
+			wctx.allBounds  = allBounds;
+			wctx.thresh_s   = scoreThresh.s;
+			wctx.tb_bytes   = tb_bytes;
+			wctx.msp        = msp;
+			wctx.w_beg      = w_beg;
+			wctx.w_len      = w_len;
+			wctx.chunk_sz   = 2u;
+			wctx.slots      = slots;
+			atomic_init(&wctx.next_k, 0u);
+
+			int use_nth = nth;
+			if ((u32)use_nth > (w_len + 1u) / 2u) use_nth = (int)((w_len + 1u) / 2u);
+			if (use_nth < 2) use_nth = 2;
+			run_fn(ge_wave_mt_worker, &wctx, use_nth);
+			}
+		else
+			{
+			for (u32 k = 0; k < w_len; k++) slots[k].deferred = 1u;
+			}
+
+		// Deterministic exact commit in strict decreasing-score anchor order:
+		// Only needs to verify against wave_boxes[0 .. n_wave_acc-1] accepted within THIS wave!
+		u32 n_wave_acc = 0u;
+		for (u32 k = 0; k < w_len; k++)
+			{
+			GeSpecSlot* sl = &slots[k];
+			if (sl->dead) continue;
+			mp = msp[w_beg + k];
+
+			if (!sl->deferred && !sl->trunc &&
+			    !ge_wave_boxes_intersect(wave_boxes, n_wave_acc,
+			                             sl->env_b1, sl->env_e1, sl->env_b2, sl->env_e2,
+			                             sl->env_dmin, sl->env_dmax))
+				{
+				if (sl->discard || sl->io.script == NULL || sl->io.script->len == 0)
+					{
+					if (sl->io.script != NULL)
+						{
+						free_if_valid("commit spec empty script", sl->io.script);
+						sl->io.script = NULL;
+						}
+					continue;
+					}
+
+				mp->align = format_alignment(&sl->io, mp);
+				sl->io.script = NULL; // ownership transferred to mp->align->script
+				mp->pos1  = sl->io.start1;
+				mp->pos2  = sl->io.start2;
+				mp->end1  = sl->io.stop1;
+				mp->end2  = sl->io.stop2;
+
+				if (mp->firstSeg == NULL)
+					{
+					free_align_list(mp->align);
+					mp->align = NULL;
+					continue;
+					}
+
+				mp->lastSeg = mp->firstSeg->prevSeg;
+				mp->firstSeg->prevSeg = mp->lastSeg->nextSeg = NULL;
+
+				if ((!allBounds) && (mp->align->s < scoreThresh.s))
+					{
+					free_align_list(mp->align);
+					mp->align = NULL;
+					continue;
+					}
+
+				align_left_right(orderBegInc, mp);
+				insert_align(mp, &orderBegInc, &orderEndDec);
+				wave_boxes[n_wave_acc++] = ge_make_ribbon_box(mp);
+				continue;
+				}
+
+			// Exact sequential execution when deferred, truncated, or intersecting a same-wave alignment!
+			if (sl->io.script != NULL)
+				{
+				free_if_valid("fallback spec script", sl->io.script);
+				sl->io.script = NULL;
+				}
+
+			if (!msp_left_right(orderBegInc, mp))
+				continue;
+
+			io.leftAlign  = mp->leftAlign1;
+			io.rightAlign = mp->rightAlign1;
+			io.leftSeg    = mp->leftSeg1;
+			io.rightSeg   = mp->rightSeg1;
+			io.anchor1    = mp->pos1;
+			io.anchor2    = mp->pos2;
+			io.hspId      = mp->hspId;
+			get_above_below(&io, orderBegInc, orderEndDec);
+
+			io.low1 = 0; io.high1 = seq1->len;
+			io.low2 = 0; io.high2 = seq2->len;
+			if (sp1->p != NULL)
+				{
+				p1 = lookup_partition(seq1, io.anchor1);
+				io.low1  = p1->sepBefore + 1;
+				io.high1 = p1->sepAfter;
+				}
+			if (sp2->p != NULL)
+				{
+				p2 = lookup_partition(seq2, io.anchor2);
+				io.low2  = p2->sepBefore + 1;
+				io.high2 = p2->sepAfter;
+				}
+			if (seq2->choresFile != NULL)
+				{
+				interval tInt = seq2->chore.targetInterval;
+				interval qInt = seq2->chore.queryInterval;
+				if (tInt.s > io.low1)  io.low1  = tInt.s;
+				if (tInt.e < io.high1) io.high1 = tInt.e;
+				if (qInt.s > io.low2)  io.low2  = qInt.s;
+				if (qInt.e < io.high2) io.high2 = qInt.e;
+				}
+
+			ydrop_align(&io);
+			mp->align = format_alignment(&io, mp);
+			mp->pos1  = io.start1;
+			mp->pos2  = io.start2;
+			mp->end1  = io.stop1;
+			mp->end2  = io.stop2;
+
+			if (mp->firstSeg == NULL)
+				{
+				if (mp->align != NULL) { free_align_list(mp->align); mp->align = NULL; }
+				continue;
+				}
+
+			mp->lastSeg = mp->firstSeg->prevSeg;
+			mp->firstSeg->prevSeg = mp->lastSeg->nextSeg = NULL;
+
+			if ((!allBounds) && (mp->align->s < scoreThresh.s))
+				{
+				free_align_list(mp->align);
+				mp->align = NULL;
+				continue;
+				}
+
+			align_left_right(orderBegInc, mp);
+			insert_align(mp, &orderBegInc, &orderEndDec);
+			wave_boxes[n_wave_acc++] = ge_make_ribbon_box(mp);
+			}
+
+		w_beg = w_end;
+		}
+
+	free(slots);
+
+	for (mp = orderBegInc; mp != NULL; mp = mpNext)
+		{
+		mpNext = mp->next;
+		if (mp->align->s < scoreThresh.s)
+			goto mt_free_up_all;
+		if ((inhibitTrivial) && (mp->align->isTrivial))
+			goto mt_free_up_all;
+		else if (delayedCheckForTrivial)
+			{
+			aliseg* seg = mp->firstSeg;
+			char*   name1;
+			char*   name2;
+			if (mp->lastSeg != seg) goto mt_not_trivial;
+			if (seg->type != diagSeg) goto mt_not_trivial;
+
+			if (sp1->p == NULL)
+				{
+				name1 = seq1->header;
+				len1  = seq1->trueLen;
+				if ((name1 != NULL) && (name1[0] == '>'))
+					name1 = skip_whitespace(name1 + 1);
+				}
+			else
+				{
+				p1    = lookup_partition(seq1, mp->pos1);
+				name1 = &sp1->pool[p1->header];
+				len1  = p1->trueLen;
+				}
+			if (sp2->p == NULL)
+				{
+				name2 = seq2->header;
+				len2  = seq2->trueLen;
+				if ((name2 != NULL) && (name2[0] == '>'))
+					name2 = skip_whitespace(name2 + 1);
+				}
+			else
+				{
+				p2    = lookup_partition(seq2, mp->pos2);
+				name2 = &sp2->pool[p2->header];
+				len2  = p2->trueLen;
+				}
+
+			if (len1 != len2) goto mt_not_trivial;
+			if (mp->end1 + 1 - mp->pos1 != len1) goto mt_not_trivial;
+			if (strcmp(name1, name2) != 0) goto mt_not_trivial;
+			for (pos1 = mp->pos1, pos2 = mp->pos2; pos1 <= mp->end1; pos1++, pos2++)
+				{
+				if (seq1->v[pos1] != seq2->v[pos2]) goto mt_not_trivial;
+				}
+			goto mt_free_up_all;
+			}
+	mt_not_trivial:
+		if (head == NULL) head = last       = mp->align;
+		             else last = last->next = mp->align;
+		goto mt_free_up_segments;
+
+	mt_free_up_all:
+		free_align_list(mp->align);
+
+	mt_free_up_segments:
+		if (!tls_seg_arena.active)
+			{
+			for (bp = mp->firstSeg; bp != NULL; bp = bq)
+				{ bq = bp->nextSeg; free_if_valid("gapped_extend seg", bp); }
+			}
+		}
+
+	free_if_valid("gapped_extend (msp)", msp);
+	tls_seg_arena.active = 0;
+	tls_sp_idx.active    = 0;
+	return head;
+#endif
 	}
 

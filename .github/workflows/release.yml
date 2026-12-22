@@ -70,7 +70,7 @@ jobs:
             ### Standalone Zero-Dependency Linux `x86_64` Static Bundle (`${{ steps.ver.outputs.tag }}`)
 
             - **Zero external dependencies** (`-static`, no shared `glibc` / `.so` version requirements; runs out of the box on any Linux `x86_64` distribution, HPC cluster node, or container).
-            - **Zero-overhead hardware CPUID auto-dispatch**: transparently dispatches to full **`AVX-512`** (`Ice Lake+` / `Sapphire Rapids` / `AMD Zen 4+`), portable **`AVX2 + BMI2`** (`x86-64-v3`), or baseline **`Scalar`** at startup via `execv` (`0%` performance loss on modern CPUs, zero `Illegal instruction` failures on heterogeneous clusters).
+            - **Zero-overhead hardware CPUID auto-dispatch**: transparently dispatches to full **`AVX-512`** (`Ice Lake+` / `Sapphire Rapids` / `AMD Zen 4+`), **`AVX-512BW`** (`Skylake` / `Cascade Lake`, e.g. Xeon Platinum 8163, without requiring VBMI/VNNI), portable **`AVX2 + BMI2`** (`x86-64-v3`), or baseline **`Scalar`** at startup via `execv` (`0%` performance loss on modern CPUs, zero `Illegal instruction` failures on heterogeneous clusters).
             - **Highlights in `v1.2.0`**:
               - Single-pass in-memory multithreaded + SIMD **`Red` repeat soft-masking** (`rabbitlastz-fill -R` / `rabbitlastz --red-mask` / `scripts/run_fastga_lastz_paf.sh -R`) for raw/unmasked *de novo* assemblies (100% byte-identical masking to Progressive Cactus `Red -cap 99.8 -sketch 1`, `10x–15x` faster with zero temporary disk I/O).
               - 100% bit-exact `LASTZ 1.04.60` (`cmp -s`) and `alnfill` (`PAF:wfmash`) compatibility when `-R` / `--red-mask` is not specified.

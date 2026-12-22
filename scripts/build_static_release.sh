@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a zero-dependency standalone Linux x86-64 static release bundle containing
-# AVX-512 (Ice Lake+ / Zen 4+), AVX2 (Haswell+ / Zen 2+), and Scalar tiers behind
-# a zero-overhead static CPUID + XGETBV execv launcher.
+# AVX-512 (Ice Lake+ / Zen 4+), AVX-512BW (Skylake / Cascade Lake), AVX2 (Haswell+ / Zen 2+),
+# and Scalar tiers behind a zero-overhead static CPUID + XGETBV execv launcher.
 
 set -euo pipefail
 
@@ -25,7 +25,7 @@ mkdir -p "${STAGE_DIR}/libexec" "${STAGE_DIR}/dropin" "${STAGE_DIR}/scripts" "${
 
 echo "=== Building standalone static RabbitLastz ${VERSION} (CC=${CC_BIN}, jobs=${JOBS}) ==="
 
-for isa in avx512 avx2 scalar; do
+for isa in avx512 avx512bw avx2 scalar; do
     echo "  [1/3] Compiling static engine tier: ISA=${isa} ..."
     WDIR="${TMP_BUILD}/build_${isa}"
     mkdir -p "${WDIR}"

@@ -190,6 +190,93 @@ void print_cigar_align_list
 
 static char* rcfSuffix[4] = { "", "~", "~", "" };
 
+static inline char* cigar_put_unspos(char* p, unspos v)
+	{
+	char tmp[24];
+	int  n = 0;
+	do
+		{
+		tmp[n++] = (char)('0' + (v % 10));
+		v /= 10;
+		} while (v != 0);
+	while (n > 0)
+		*p++ = tmp[--n];
+	return p;
+	}
+
+static inline char* cigar_emit_op(FILE* f, char* buf, char* p, unspos len, char op,
+                                  int letterAfter, int withSpaces, int hideSingles)
+	{
+	if ((size_t)(p - buf) > 32700u)
+		{
+		fwrite(buf, 1, (size_t)(p - buf), f);
+		p = buf;
+		}
+	if ((!letterAfter) && (!withSpaces))
+		{
+		*p++ = op;
+		p = cigar_put_unspos(p, len);
+		}
+	else if ((!letterAfter) && (withSpaces))
+		{
+		*p++ = ' ';
+		*p++ = op;
+		*p++ = ' ';
+		p = cigar_put_unspos(p, len);
+		}
+	else if ((hideSingles) && (len == 1))
+		{
+		*p++ = op;
+		}
+	else
+		{
+		p = cigar_put_unspos(p, len);
+		*p++ = op;
+		}
+	return p;
+	}
+
+static char* cigar_append_mismatchy_run
+   (FILE*	f,
+	char*	buf,
+	char*	p,
+	u8*		s1,
+	u8*		s2,
+	unspos	length,
+	int		letterAfter,
+	int		withSpaces,
+	int		hideSingles,
+	int		lowercase)
+	{
+	char	chX     = (lowercase) ? 'x' : 'X';
+	int		runIsMm = false;
+	unspos	runLen  = 0;
+	for (unspos ix = 0; ix < length; ix++)
+		{
+		s8 b1 = nuc_to_bits[s1[ix]];
+		s8 b2 = nuc_to_bits[s2[ix]];
+		if ((b1 == b2) && (b1 >= 0))
+			{
+			if (!runIsMm) { runLen++; continue; }
+			if (runLen > 0)
+				p = cigar_emit_op(f, buf, p, runLen, chX, letterAfter, withSpaces, hideSingles);
+			runIsMm = false;
+			runLen  = 1;
+			}
+		else
+			{
+			if (runIsMm) { runLen++; continue; }
+			if (runLen > 0)
+				p = cigar_emit_op(f, buf, p, runLen, '=', letterAfter, withSpaces, hideSingles);
+			runIsMm = true;
+			runLen  = 1;
+			}
+		}
+	if (runLen > 0)
+		p = cigar_emit_op(f, buf, p, runLen, runIsMm ? chX : '=', letterAfter, withSpaces, hideSingles);
+	return p;
+	}
+
 void print_cigar_align
    (FILE*			f,
 	seq*			seq1,
@@ -305,19 +392,19 @@ void print_cigar_align
 		            s);
 
 	opIx = 0;
+	{
+	char  obuf[32768];
+	char* op = obuf;
 	for (i=j=0 ; (i< height)||(j<width) ; )
 		{
 		run = edit_script_run_of_subs (script, &opIx);
 		if (run > 0)
 			{
 			if (markMismatches)
-				print_cigar_mismatchy_run (f, s1+i, s2+j, run,
-				                           letterAfter, withSpaces, hideSingles, lowercase);
+				op = cigar_append_mismatchy_run (f, obuf, op, s1+i, s2+j, run,
+				                                 letterAfter, withSpaces, hideSingles, lowercase);
 			else
-				{
-				if (letterAfter) fprintf (f, unsposFmt "%c",   run, chM);
-				            else fprintf (f, " %c " unsposFmt, chM, run);
-				}
+				op = cigar_emit_op (f, obuf, op, run, chM, letterAfter, !letterAfter, false);
 			i += run; j += run;
 			}
 
@@ -326,28 +413,17 @@ void print_cigar_align
 			prevI = i;  prevJ = j;
 			edit_script_indel_len (script, &opIx, &i, &j);
 			if (i > prevI)
-				{
-				if (!letterAfter)
-					fprintf (f, " %c " unsposFmt, chD, i - prevI);
-				else if ((hideSingles) && (i - prevI == 1))
-					fprintf (f, "%c", chD);
-				else
-					fprintf (f, unsposFmt "%c", i - prevI, chD);
-				}
+				op = cigar_emit_op (f, obuf, op, i - prevI, chD, letterAfter, !letterAfter, hideSingles);
 			if (j > prevJ)
-				{
-				if (!letterAfter)
-					fprintf (f, " %c " unsposFmt, chI, j - prevJ);
-				else if ((hideSingles) && (j - prevJ == 1))
-					fprintf (f, "%c", chI);
-				else
-					fprintf (f, unsposFmt "%c", j - prevJ, chI);
-				}
+				op = cigar_emit_op (f, obuf, op, j - prevJ, chI, letterAfter, !letterAfter, hideSingles);
 			}
 		}
 
 	if (withNewLine)
-		fprintf (f, "\n");
+		*op++ = '\n';
+	if (op > obuf)
+		fwrite (obuf, 1, (size_t)(op - obuf), f);
+	}
 	}
 
 //----------

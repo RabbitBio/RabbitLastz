@@ -5,7 +5,7 @@
  * Resolves /proc/self/exe (working transparently across PATH lookups and
  * dropin/lastz or dropin/alnfill symlinks), detects the highest instruction-set
  * tier supported by BOTH hardware CPUID and the OS kernel XSAVE state
- * (avx512 -> avx2 -> scalar, overridable via RABBITLASTZ_ISA), and replaces the
+ * (avx512 -> avx512bw -> avx2 -> scalar, overridable via RABBITLASTZ_ISA), and replaces the
  * current process image in-place via execv().
  */
 
@@ -30,9 +30,10 @@ static inline uint64_t xgetbv_xcr0(void) {
 static const char *detect_best_isa(void) {
     const char *env_isa = getenv("RABBITLASTZ_ISA");
     if (env_isa && *env_isa) {
-        if (strcmp(env_isa, "avx512") == 0 ||
-            strcmp(env_isa, "avx2")   == 0 ||
-            strcmp(env_isa, "scalar") == 0) {
+        if (strcmp(env_isa, "avx512")   == 0 ||
+            strcmp(env_isa, "avx512bw") == 0 ||
+            strcmp(env_isa, "avx2")     == 0 ||
+            strcmp(env_isa, "scalar")   == 0) {
             return env_isa;
         }
     }
@@ -75,9 +76,11 @@ static const char *detect_best_isa(void) {
         const unsigned int need_512_ecx =
             (1u << 1) | (1u << 6) | (1u << 11) | (1u << 12);
 
-        if ((l7_ebx & need_512_ebx) == need_512_ebx &&
-            (l7_ecx & need_512_ecx) == need_512_ecx) {
-            return "avx512";
+        if ((l7_ebx & need_512_ebx) == need_512_ebx) {
+            if ((l7_ecx & need_512_ecx) == need_512_ecx) {
+                return "avx512";
+            }
+            return "avx512bw";
         }
     }
 
@@ -119,8 +122,13 @@ int main(int argc, char **argv) {
 
     execv(target_bin, argv);
 
-    // Fallback to avx2 -> scalar if a partial bundle was unpacked
+    // Fallback chain: avx512 -> avx512bw -> avx2 -> scalar if a partial bundle was unpacked
     if (strcmp(isa, "avx512") == 0) {
+        snprintf(target_bin, sizeof(target_bin), "%s/libexec/%s-avx512bw",
+                 self_path, TARGET_PROG_NAME);
+        execv(target_bin, argv);
+    }
+    if (strcmp(isa, "avx512") == 0 || strcmp(isa, "avx512bw") == 0) {
         snprintf(target_bin, sizeof(target_bin), "%s/libexec/%s-avx2",
                  self_path, TARGET_PROG_NAME);
         execv(target_bin, argv);
