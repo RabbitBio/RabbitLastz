@@ -4311,20 +4311,20 @@ static void p2_search_strand_mt(
         return;
     }
 #endif
-    if (nth <= 1) {
-        p2_search_strand_st(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
-                            self_mode, opp_sum, q_sp, out_hsps_opt);
-        return;
-    }
     if (ctx->use_csr && ctx->csr_bm != NULL && t_cls != NULL && q_cls != NULL &&
         ctx->n_t_seeds >= 4096u && (q_len - ctx->seed_len + 1u) >= 4096u &&
         p2_cfg_q_super_bp() >= 16384u) {
         const char *no_csr = getenv("RC_P2_NO_CSR");
         if (!no_csr || no_csr[0] != '1') {
             p2_search_csr_mt(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
-                             nth, self_mode, opp_sum, q_sp, out_hsps_opt);
+                             nth < 1 ? 1 : nth, self_mode, opp_sum, q_sp, out_hsps_opt);
             return;
         }
+    }
+    if (nth <= 1) {
+        p2_search_strand_st(ctx, t_v, t_cls, t_len, q_v, q_cls, q_len, hp,
+                            self_mode, opp_sum, q_sp, out_hsps_opt);
+        return;
     }
     if (nth > CLI_MAX_THREADS) nth = CLI_MAX_THREADS;
 

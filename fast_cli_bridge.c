@@ -4690,13 +4690,21 @@ static inline __attribute__((always_inline)) uint32_t cli_run_xdrop_batch_leaf_a
             uint32_t noff_28 = (uint32_t)(s28 > 0 ? s28 : 0);
             _mm_prefetch((const char *)(t_cls + noff_28),       _MM_HINT_T1);
             _mm_prefetch((const char *)(t_cls + noff_28 + 48u), _MM_HINT_T1);
-            int32_t  s8      = (int32_t)(hp[8].pos1 >> 1) - 32;
+            uint32_t np1_8   = hp[8].pos1;
+            uint32_t np2_8   = pos2_base + (hp[8].key >> 4);
+            uint32_t nhd_8   = ((uint32_t)((int32_t)np1_8 - (int32_t)np2_8)) & CLI_DIAG_HASH_MASK;
+            int32_t  s8      = (int32_t)(np1_8 >> 1) - 32;
             uint32_t noff_8  = (uint32_t)(s8 > 0 ? s8 : 0);
+            _mm_prefetch((const char *)&diag_tab[nhd_8],        _MM_HINT_T0);
             _mm_prefetch((const char *)(t_cls + noff_8),        _MM_HINT_T0);
             _mm_prefetch((const char *)(t_cls + noff_8 + 48u),  _MM_HINT_T0);
         } else if (hp < hend_pf8) {
-            int32_t  s8      = (int32_t)(hp[8].pos1 >> 1) - 32;
+            uint32_t np1_8   = hp[8].pos1;
+            uint32_t np2_8   = pos2_base + (hp[8].key >> 4);
+            uint32_t nhd_8   = ((uint32_t)((int32_t)np1_8 - (int32_t)np2_8)) & CLI_DIAG_HASH_MASK;
+            int32_t  s8      = (int32_t)(np1_8 >> 1) - 32;
             uint32_t noff_8  = (uint32_t)(s8 > 0 ? s8 : 0);
+            _mm_prefetch((const char *)&diag_tab[nhd_8],        _MM_HINT_T0);
             _mm_prefetch((const char *)(t_cls + noff_8),        _MM_HINT_T0);
             _mm_prefetch((const char *)(t_cls + noff_8 + 48u),  _MM_HINT_T0);
         }
@@ -4832,6 +4840,16 @@ static __attribute__((hot, noinline)) uint32_t cli_run_xdrop_batch_avx2(
     uint32_t h = *cur_h;
 
     for (; h < n_hits; h++) {
+        if (__builtin_expect(h + 8u < n_hits, 1)) {
+            uint32_t np1_8  = sorted[h + 8u].pos1;
+            uint32_t np2_8  = pos2_base + (sorted[h + 8u].key >> 4);
+            uint32_t nhd_8  = ((uint32_t)((int32_t)np1_8 - (int32_t)np2_8)) & CLI_DIAG_HASH_MASK;
+            int32_t  s8     = (int32_t)(np1_8 >> 1) - 32;
+            uint32_t noff_8 = (uint32_t)(s8 > 0 ? s8 : 0);
+            _mm_prefetch((const char *)&diag_tab[nhd_8],       _MM_HINT_T0);
+            _mm_prefetch((const char *)(t_cls + noff_8),       _MM_HINT_T0);
+            _mm_prefetch((const char *)(t_cls + noff_8 + 48u), _MM_HINT_T0);
+        }
         uint32_t pos1 = sorted[h].pos1;
         uint32_t pos2 = pos2_base + (sorted[h].key >> 4);
         int32_t  diag = (int32_t)pos1 - (int32_t)pos2;
@@ -7713,8 +7731,11 @@ static void cli_compute_pool_topology(MtCsrShared *sh) {
     // physical-core-first; inside multi-process companion pools (g_pool_has_cpuset == 1, where parent
     // OpenMP paffy/CAF threads share the socket), keep half-socket pool affinity unless bit 4 (16) or
     // bit 5 (32) is set so spin-barriers never suffer OS timeslice convoy stalls!
-    const int want_pin = g_pool_has_cpuset ? (((p16_fl & 48) != 0) && tot >= 2)
-                                           : (((p16_fl & 24) != 0) && tot >= sh->pool_nth);
+    // Never self-pin a single-thread (-t 1) process to ordered_cpus[0], so N concurrent `rabbitlastz -t 1`
+    // worker processes can be scheduled freely across all cores by the OS kernel.
+    const int want_pin = (sh->pool_nth > 1) &&
+                         (g_pool_has_cpuset ? (((p16_fl & 48) != 0) && tot >= 2)
+                                            : (((p16_fl & 24) != 0) && tot >= sh->pool_nth));
     if (want_pin) {
         cpu_set_t one0;
         CPU_ZERO(&one0);
@@ -8485,13 +8506,14 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
         }
     }
 #endif
-    const int p2_auto_ok = (ctx->use_csr && p2_want_nth > 1 && q_len >= 65536u &&
-                            t_len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u);
+    const int p2_auto_ok = (ctx->use_csr && p2_want_nth >= 1 && q_len >= 65536u &&
+                            t_len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u &&
+                            (uint64_t)t_len * (uint64_t)q_len >= 4000000000000ULL);
     const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
                               (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
                               ((p2_set == 1) || (p2_set == 2 && p2_auto_ok));
     if (use_p2_direct) {
-        if (p2_want_nth > 1 && (p2_set == 1 || q_len >= 65536u) && t_cls != NULL) {
+        if (p2_want_nth >= 1 && (p2_set == 1 || q_len >= 65536u) && t_cls != NULL) {
             p2_search_strand_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len, hp,
                                 p2_want_nth, self_mode, opp_sum, &query->partition, NULL);
         } else {
@@ -8619,7 +8641,7 @@ static void fast_lastz_cli_search_strand_impl(seq *target, seq *query, control *
 strand_done_check_shadow:
     if (use_p2_shadow) {
         P2HspVec p2_sh_got = { NULL, 0u, 0u };
-        if (p2_want_nth > 1 && q_len >= 65536u && t_cls != NULL) {
+        if (p2_want_nth >= 1 && q_len >= 65536u && t_cls != NULL) {
             p2_search_strand_mt(ctx, target->v, t_cls, t_len, query->v, ctx->q_cls, q_len,
                                 p2_sink.inner_hp, p2_want_nth, self_mode, opp_sum, &query->partition, &p2_sh_got);
         } else {
@@ -8853,8 +8875,9 @@ void fast_lastz_cli_presearch_short_batch(
     int p2_set = p2_mode_setting();
     const int use_p2_shadow = p2_shadow_enabled() && !g_cli_stats_on &&
                               (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u);
-    const int p2_auto_ok = (ctx->use_csr && want_nth > 1 && cat_len >= 16384u &&
-                            target->len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u);
+    const int p2_auto_ok = (ctx->use_csr && want_nth >= 1 && cat_len >= 16384u &&
+                            target->len >= 65536u && t_cls != NULL && ctx->n_t_seeds >= 4096u &&
+                            (uint64_t)target->len * (uint64_t)cat_len >= 4000000000000ULL);
     const int use_p2_direct = !use_p2_shadow && !g_cli_stats_on &&
                               (ctx->ry_bits <= 15u && ctx->ag_bits <= 15u) &&
                               ((p2_set == 1) || (p2_set == 2 && p2_auto_ok));
@@ -8867,7 +8890,7 @@ void fast_lastz_cli_presearch_short_batch(
     } else
 #endif
     if (use_p2_direct) {
-        if (want_nth > 1 && (p2_set == 1 || cat_len >= 16384u) && t_cls != NULL) {
+        if (want_nth >= 1 && (p2_set == 1 || cat_len >= 16384u) && t_cls != NULL) {
             p2_search_strand_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
                                 &hp_wrap, want_nth, 0, 0, NULL, NULL);
         } else {
@@ -8887,7 +8910,7 @@ void fast_lastz_cli_presearch_short_batch(
             cli_search_csr_st(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len, &hp_shadow);
         }
         P2HspVec p2_sh_got = { NULL, 0u, 0u };
-        if (want_nth > 1 && cat_len >= 16384u && t_cls != NULL) {
+        if (want_nth >= 1 && cat_len >= 16384u && t_cls != NULL) {
             p2_search_strand_mt(ctx, target->v, t_cls, target->len, q_cat, q_cat_cls, cat_len,
                                 &hp_wrap, want_nth, 0, 0, NULL, &p2_sh_got);
         } else {

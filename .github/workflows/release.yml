@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v1.3.0)'
+        description: 'Release version label (e.g. v1.3.1)'
         required: false
-        default: 'v1.3.0'
+        default: 'v1.3.1'
 
 permissions:
   contents: write
@@ -27,7 +27,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
           else
-            echo "tag=${{ github.event.inputs.tag || 'v1.3.0' }}" >> "${GITHUB_OUTPUT}"
+            echo "tag=${{ github.event.inputs.tag || 'v1.3.1' }}" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Build zero-dependency multi-ISA static release bundles
@@ -108,6 +108,7 @@ jobs:
 
             ### Highlights in `${{ steps.ver.outputs.tag }}`
 
+            - **L1d/L2-Bucketed Single-Thread (`-t 1`) & Concurrent Multi-Process Throughput**: unify `-t 1` CSR seed search onto `P2-CSR` (`16 KiB` L1d `ag_off` + `64`-way L1d `diag_tab` shards) with adaptive small-pair bypass (`t_len * q_len >= 4e12`), non-pinning `-t 1` process scheduling, and `diag_tab` prefetch — delivering **`1.40x–1.54x` faster 32-way concurrent `-t 1` throughput** on Xeon servers while keeping single-process latency optimal.
             - **Pure `AVX-512BW` Skylake / Cascade Lake Vectorization Tier (`ISA=avx512bw`)**: full 64-bp leftward + 32-bp rightward P1-5 4-Prefix exact SIMD funnel and nibble unpack using pure `AVX-512BW+VL` (`vpshufb`, `vpmaddubsw`/`vpmaddwd`/`vpsrad`) — **`3.7x` seed-search speedup (`2.0x–2.4x` end-to-end)** on Xeon Platinum 8163 over AVX2, without requiring `AVX512-VBMI`/`VNNI`/`BITALG`.
             - **P2 Cache-Tiled Multi-Threaded Seed Search & P1-5 Funnel (`p2_tiled_search.h`)**: cache-resident tiled `(RY, AG)` seed search, batch replay, and 3-tier exact SIMD ungapped X-drop funnel across `avx512`, `avx512bw`, and `avx2`.
             - **Exact Wave-Parallel Multi-Threaded Gapped Extension (`gapped_extend_mt_exact`) & Parallel ASCII PAF Output**: deterministic bit-exact parallelization of gapped alignment, ASCII PAF formatting, and short-query batch replay.
