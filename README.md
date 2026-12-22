@@ -2,12 +2,12 @@
 
 **Bit-Exact Acceleration of LASTZ on Multicore CPUs**
 
-[![Release: v1.2.0](https://img.shields.io/badge/Release-v1.2.0-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.2.0)
+[![Release: v1.3.0](https://img.shields.io/badge/Release-v1.3.0-green.svg)](https://github.com/RabbitBio/RabbitLastz/releases/tag/v1.3.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Documentation: **[English User Manual](docs/MANUAL.md)** | **[中文用户手册](docs/MANUAL_ZH.md)** | **[Benchmarks & Reproducibility](benchmarks/README.md)**
 
-**RabbitLastz** is a high-performance pairwise DNA sequence alignment suite compatible with standard 32-bit integer-scoring **LASTZ (`1.04.60`, `score_type=I`)** for modern multicore CPUs (`AVX-512`, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through density-adaptive `(RY, AG)` seed indexing, lock-free deterministic diagonal partitioning, asymmetric SIMD ungapped X-drop filtering, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
+**RabbitLastz** is a high-performance pairwise DNA sequence alignment suite compatible with standard 32-bit integer-scoring **LASTZ (`1.04.60`, `score_type=I`)** for modern multicore CPUs (`AVX-512` Ice Lake+/Zen 4+, pure `AVX-512BW` Skylake/Cascade Lake, portable `AVX2`, and baseline `Scalar` instruction sets). It accelerates sensitive local alignment through cache-tiled `(RY, AG)` seed indexing (P2), lock-free deterministic diagonal partitioning, asymmetric SIMD 4-Prefix ungapped X-drop filtering (P1-5), exact wave-parallel gapped extension, horizontal intra-row Segmented Kogge-Stone Y-drop dynamic programming, and NUMA-aware whole-genome gap scheduling.
 
 RabbitLastz provides two executables and zero-configuration drop-in wrappers with **zero external library dependencies** beyond standard `-lm -lpthread` (`libdeflate v1.22` is vendored):
 
@@ -24,12 +24,18 @@ RabbitLastz provides two executables and zero-configuration drop-in wrappers wit
 **Option A — Zero-dependency Linux `x86_64` static release (no compilation or `glibc` dependencies):**
 
 ```bash
-# Download and unpack from GitHub Releases (auto-dispatches AVX-512 -> AVX2 -> Scalar via CPUID)
-curl -LO https://github.com/RabbitBio/RabbitLastz/releases/download/v1.2.0/rabbitlastz-v1.2.0-linux-x86_64-static.tar.gz
-tar -xzf rabbitlastz-v1.2.0-linux-x86_64-static.tar.gz
-cd rabbitlastz-v1.2.0-linux-x86_64-static
+# Universal auto-dispatch bundle (CPUID auto-dispatches AVX-512 -> AVX-512BW -> AVX2 -> Scalar)
+curl -LO https://github.com/RabbitBio/RabbitLastz/releases/download/v1.3.0/rabbitlastz-v1.3.0-linux-x86_64-static.tar.gz
+tar -xzf rabbitlastz-v1.3.0-linux-x86_64-static.tar.gz
+cd rabbitlastz-v1.3.0-linux-x86_64-static
 ./rabbitlastz --version
 ./rabbitlastz-fill --version
+
+# Or download an individual standalone ISA tarball directly (no launcher needed):
+#   - rabbitlastz-v1.3.0-linux-x86_64-avx512-static.tar.gz   (Ice Lake+ / Sapphire Rapids / Zen 4+)
+#   - rabbitlastz-v1.3.0-linux-x86_64-avx512bw-static.tar.gz (Skylake / Cascade Lake, e.g. Xeon 8163)
+#   - rabbitlastz-v1.3.0-linux-x86_64-avx2-static.tar.gz     (Haswell+ / Zen 2+ / x86-64-v3)
+#   - rabbitlastz-v1.3.0-linux-x86_64-scalar-static.tar.gz   (Universal baseline x86-64)
 ```
 
 **Option B — Build from source** (requires Linux/POSIX with `gcc` >= 9, `clang` >= 11, or Intel `icx`):
@@ -38,8 +44,12 @@ cd rabbitlastz-v1.2.0-linux-x86_64-static
 git clone https://github.com/RabbitBio/RabbitLastz.git
 cd RabbitLastz
 
-# Default build (ISA=native: enables AVX-512 on Ice Lake / Sapphire Rapids / Zen 4+, or native CPU ISA)
+# Default build (ISA=native: targets host CPU ISA)
 make CC=gcc -j
+
+# Portable AVX-512 builds: full Ice Lake+/Zen 4+ (avx512) or Skylake/Cascade Lake (avx512bw)
+make clean && make CC=gcc ISA=avx512 -j
+make clean && make CC=gcc ISA=avx512bw -j
 
 # Portable x86-64-v3 build (AVX2 + BMI2 + FMA, runs across Haswell / Skylake / Zen 2 / Zen 3+)
 make clean && make CC=gcc ISA=avx2 -j
@@ -47,7 +57,7 @@ make clean && make CC=gcc ISA=avx2 -j
 # Portable baseline scalar C build (runs on any architecture)
 make clean && make CC=gcc ISA=scalar -j
 
-# Build universal zero-dependency static release bundle into ./dist/
+# Build universal + per-ISA zero-dependency static release tarballs into ./dist/
 make static-release
 
 # Optional system/prefix installation (installs rabbitlastz and rabbitlastz-fill to $PREFIX/bin)
