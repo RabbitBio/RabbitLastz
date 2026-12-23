@@ -774,6 +774,7 @@ static void sq_par_extend_strand
 	                             0, false, false);
 	if (al != NULL)
 		{
+		al = fast_lastz_cli_neural_rescue_list (c->target, qLocal, al, 0);
 		sq_par_emit_align_list (c, qLocal, al, out, io_mf);
 		free_align_list (al);
 		}
@@ -3995,6 +3996,8 @@ static void filter_and_emit_align_list (seq* target, seq* query, alignel* alignL
 	{
 	if (alignList == NULL) return;
 
+	alignList = fast_lastz_cli_neural_rescue_list (target, query, alignList, 1);
+
 	if ((currParams->minIdentity > 0) || (currParams->maxIdentity < 1))
 		alignList = filter_aligns_by_identity
 		              (target, query, alignList,
@@ -4336,6 +4339,7 @@ void finish_one_strand
 		                           maxPairedBases,
 		                           currParams->overlyPairedWarn,
 		                           currParams->overlyPairedKeep);
+		alignList = fast_lastz_cli_neural_rescue_list (target, query, alignList, 1);
 		snoopAlignList_1;
 		dbg_timing_add (debugClockGappedExtend);
 		}
@@ -5247,6 +5251,7 @@ static alignel* mirror_alignments
 			b->s    = a->s;
 			b->seq1 = a->seq1;
 			b->seq2 = a->seq2;
+			b->hspId = a->hspId;
 			b->next = NULL;
 
 			b->script = edit_script_copy (a->script);
@@ -5356,6 +5361,7 @@ static alignel* mirror_alignments
 			b->s    = a->s;
 			b->seq1 = a->seq1;
 			b->seq2 = a->seq2;
+			b->hspId = a->hspId;
 			b->next = NULL;
 
 			b->script = edit_script_copy (a->script);
@@ -5438,6 +5444,7 @@ static void usage (void)
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
+	fprintf (helpout, "  --neural-rescue        Stage-2 INT8 CNN distant-homology rescue in syntenic micro-gaps\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -5558,6 +5565,7 @@ static void all_options (void)
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
+	fprintf (helpout, "  --neural-rescue        Stage-2 INT8 CNN distant-homology rescue in syntenic micro-gaps\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -6747,6 +6755,30 @@ static void parse_options_loop
 		if (strcmp (arg, "--nored-mask") == 0)
 			{
 			fast_lastz_cli_set_red_mask (0);
+			goto next_arg_erase;
+			}
+
+		// --neural-rescue / -N / --neural-min-prob=<float> / --noneural-rescue
+
+		if ((strcmp (arg, "--neural-rescue") == 0)
+		 || (strcmp (arg, "-N") == 0))
+			{
+			fast_lastz_cli_set_neural_rescue (1, 0.0);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--noneural-rescue") == 0)
+			{
+			fast_lastz_cli_set_neural_rescue (0, 0.0);
+			goto next_arg_erase;
+			}
+
+		if (strcmp_prefix (arg, "--neural-min-prob=") == 0)
+			{
+			double mp = atof (argStr);
+			if ((mp <= 0.0) || (mp > 1.0))
+				suicidef ("--neural-min-prob must be in (0, 1]");
+			fast_lastz_cli_set_neural_rescue (1, mp);
 			goto next_arg_erase;
 			}
 

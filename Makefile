@@ -143,7 +143,7 @@ LDEF_SRCS = \
 
 GLUE_CORE_OBJS = $(GLUE_CORE_SRCS:.c=.o)
 GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
-CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
+CORE_OBJS      = fast_engine.o fast_neural_rescue.o $(GLUE_CORE_OBJS)
 LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
 
 PREFIX ?= /usr/local
@@ -160,7 +160,7 @@ bench_1core: bench_1core.o $(CORE_OBJS)
 rabbitlastz-fill: alnfill_fast.o fast_red.o $(CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-rabbitlastz: fast_cli_bridge.o fast_red.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz: fast_cli_bridge.o fast_red.o fast_neural_rescue.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 dropin: rabbitlastz rabbitlastz-fill
@@ -174,6 +174,7 @@ install: rabbitlastz rabbitlastz-fill
 
 test: rabbitlastz rabbitlastz-fill dropin
 	python3 tests/run_regression.py
+	python3 tests/test_neural_isa_bitexact.py
 
 static-release:
 	bash scripts/build_static_release.sh

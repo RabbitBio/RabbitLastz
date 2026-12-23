@@ -1373,7 +1373,7 @@ void print_genpaf_align
 				else                fprintf (f, "NA");
 				break;
 			case genpafHspId:
-				fprintf (f, u64Fmt, hspId);
+				fprintf (f, u64Fmt, (hspId & ~(1ULL << 63)));
 				break;
 			case genpafPositionHash:
 				h = alignment_hash (beg1, end1, seq1->revCompFlags,
@@ -1423,6 +1423,8 @@ void print_genpaf_align
 				break;
 			}
 		}
+	if (((hspId & (1ULL << 63)) != 0ULL) && (strchr (keys, genpafPafScore) != NULL))
+		fprintf (f, "\tnr:i:1");
 	fprintf (f, "\n");
 	}
 
@@ -1976,7 +1978,7 @@ void print_genpaf_match
 				else                fprintf (f, "NA");
 				break;
 			case genpafHspId:
-				fprintf (f, u64Fmt, hspId);
+				fprintf (f, u64Fmt, (hspId & ~(1ULL << 63)));
 				break;
 			case genpafPositionHash:
 				h = alignment_hash (pos1, pos1+length, seq1->revCompFlags,
@@ -2022,6 +2024,8 @@ void print_genpaf_match
 				break;
 			}
 		}
+	if (((hspId & (1ULL << 63)) != 0ULL) && (strchr (keys, genpafPafScore) != NULL))
+		fprintf (f, "\tnr:i:1");
 	fprintf (f, "\n");
 	}
 

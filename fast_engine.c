@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include "fast_engine.h"
+#include "fast_neural_rescue.h"
 
 #include "utilities.h"
 #include "dna_utilities.h"
@@ -34,6 +35,13 @@ static score     g_yDrop         = 9400;
 static sthresh   g_hspThresh     = { 'S', 3000, 0, 0 };
 static sthresh   g_gapThresh     = { 'S', 3000, 0, 0 };
 static int       g_inited        = 0;
+static FastNeuralConfig g_neural_cfg = { 0, 0.90, 40u, 16384u };
+
+void fast_lastz_set_neural_rescue(int enabled, double min_prob) {
+    if (!g_inited) fast_neural_default_config(&g_neural_cfg);
+    g_neural_cfg.enabled = (enabled != 0) ? 1 : 0;
+    if (min_prob > 0.0 && min_prob <= 1.0) g_neural_cfg.min_prob = min_prob;
+}
 
 static uint8_t  g_mcls_q[256]    __attribute__((aligned(64)));
 static uint8_t  g_mcls_t[256]    __attribute__((aligned(64)));
@@ -243,6 +251,7 @@ struct FastLastzCtx {
     char     *cigar_buf;
     size_t    cigar_cap;
 
+    FastNeuralCtx *neural_ctx;
     FastLastzStats stats;
 };
 
@@ -349,6 +358,7 @@ FastLastzCtx *fast_lastz_ctx_create(void) {
 
 void fast_lastz_ctx_destroy(FastLastzCtx *ctx) {
     if (!ctx) return;
+    if (ctx->neural_ctx) fast_neural_ctx_destroy(ctx->neural_ctx);
     free(ctx->cigar_buf);
     free_segment_table(ctx->anchors);
     free_traceback(ctx->tb);
@@ -2752,6 +2762,10 @@ static int append_paf_wfmash_direct(
         dst = paf_put_i32(dst, (int32_t)a->s);
         memcpy(dst, "\tcg:Z:", 6); dst += 6;
         memcpy(dst, ctx->cigar_buf, cg_len); dst += cg_len;
+        if (__builtin_expect((a->hspId & NEURAL_RESCUE_HSP_FLAG) != 0ULL, 0)) {
+            memcpy(dst, "\tnr:i:1", 7);
+            dst += 7;
+        }
         *dst++ = '\n';
         out->len = (size_t)(dst - out->data);
     }
@@ -2810,6 +2824,22 @@ static int run_gapped_and_emit(
 
     if (alignList == NULL) return 0;
 
+    if (__builtin_expect(g_neural_cfg.enabled != 0, 0)) {
+        double tn0 = collect_timing ? now_sec() : 0.0;
+        if (!ctx->neural_ctx) ctx->neural_ctx = fast_neural_ctx_create();
+        int is_minus = ((query->revCompFlags & rcf_rev) != 0);
+        int allow_lead  = (t_beg > 0u) && (is_minus ? (q_beg + query->len < q_full_len) : (q_beg > 0u));
+        int allow_trail = (t_beg + target->len < t_full_len) && (is_minus ? (q_beg > 0u) : (q_beg + query->len < q_full_len));
+        uint64_t nr_cnt = 0ULL;
+        alignList = fast_neural_rescue_weave_align_list(
+            ctx->neural_ctx, &g_neural_cfg, alignList,
+            target->v, target->len, query->v, query->len,
+            1, allow_lead, allow_trail, 1, NULL, &nr_cnt
+        );
+        ctx->stats.n_neural_rescued += nr_cnt;
+        if (collect_timing) ctx->stats.neural_s += now_sec() - tn0;
+    }
+
     double to0 = collect_timing ? now_sec() : 0.0;
     int n_out = append_paf_wfmash_direct(ctx, alignList, target, query,
                                          q_full_len, q_beg, t_full_len, t_beg, out);
@@ -2847,11 +2877,11 @@ int fast_lastz_align_pair_strand(
     double t1 = collect_timing ? now_sec() : 0.0;
     uint32_t n_seeds = build_ry12_index(ctx, ctx->t_buf, t_len);
     if (collect_timing) ctx->stats.postab_s += now_sec() - t1;
-    if (n_seeds == 0) return 0;
+    if (n_seeds == 0 && __builtin_expect(g_neural_cfg.enabled == 0, 1)) return 0;
 
     double t1b = collect_timing ? now_sec() : 0.0;
     int t_cls_ok = 0, q_cls_ok = 0;
-    if (g_xdrop16_safe) {
+    if (n_seeds > 0 && g_xdrop16_safe) {
         t_cls_ok = encode_mcls(ctx->t_cls, ctx->t_buf, t_len, g_mcls_t);
         q_cls_ok = encode_mcls(ctx->q_cls, ctx->q_fwd, q_len, g_mcls_q);
     }
@@ -2862,7 +2892,7 @@ int fast_lastz_align_pair_strand(
     int t_rev_ready = 0;
     int total_aligns = 0;
 
-    if (strand_mode != 2) {
+    if (n_seeds > 0 && strand_mode != 2) {
         init_light_seq(&query, ctx->q_fwd, q_len, q_name, rcf_forward);
         empty_segment_table(ctx->anchors);
 
@@ -2874,7 +2904,7 @@ int fast_lastz_align_pair_strand(
                                             q_full_len, q_beg, t_full_len, t_beg, out, collect_timing);
     }
 
-    if (strand_mode != 1) {
+    if (n_seeds > 0 && strand_mode != 1) {
         double t3 = collect_timing ? now_sec() : 0.0;
         copy_revcomp_u8(ctx->q_rc, ctx->q_fwd, q_len);
         if (t_cls_ok && q_cls_ok) q_cls_ok = encode_mcls(ctx->q_cls, ctx->q_rc, q_len, g_mcls_q);
@@ -2889,6 +2919,71 @@ int fast_lastz_align_pair_strand(
 
         total_aligns += run_gapped_and_emit(ctx, &target, &t_rev_ready, &query,
                                             q_full_len, q_beg, t_full_len, t_beg, out, collect_timing);
+    }
+
+    // Stage-2 full micro-gap rescue when Stage-1 found 0 alignments inside an interior alngap interval
+    // (restricted to strand_mode == 0 so >=64Mcell split-strand antisense tasks never fire blind rescue)
+    if (__builtin_expect(g_neural_cfg.enabled != 0 && total_aligns == 0 && strand_mode == 0, 0)) {
+        if (t_beg > 0u && (t_beg + t_len < t_full_len) &&
+            q_beg > 0u && (q_beg + q_len < q_full_len) &&
+            t_len >= g_neural_cfg.min_gap_bp && t_len <= g_neural_cfg.max_gap_bp &&
+            q_len >= g_neural_cfg.min_gap_bp && q_len <= g_neural_cfg.max_gap_bp)
+        {
+            double tn0 = collect_timing ? now_sec() : 0.0;
+            if (!ctx->neural_ctx) ctx->neural_ctx = fast_neural_ctx_create();
+            alignel *al_plus = NULL, *al_minus = NULL;
+            uint32_t cnt_p = 0u, cnt_m = 0u;
+            int64_t  sum_p = 0,  sum_m = 0;
+
+            int t_encoded = 0;
+            if (strand_mode != 2) {
+                if (memchr(ctx->t_buf, '\0', t_len) == NULL) {
+                    al_plus = fast_neural_rescue_gap_ex(
+                        ctx->neural_ctx, &g_neural_cfg,
+                        ctx->t_buf, t_len, 0u,
+                        ctx->q_fwd, q_len, 0u,
+                        ctx->t_buf, ctx->q_fwd, 0, &cnt_p
+                    );
+                    t_encoded = 1;
+                    for (alignel *a = al_plus; a != NULL; a = a->next) sum_p += a->s;
+                }
+            }
+            if (al_plus == NULL && strand_mode != 1) {
+                if (n_seeds == 0) copy_revcomp_u8(ctx->q_rc, ctx->q_fwd, q_len);
+                al_minus = fast_neural_rescue_gap_ex(
+                    ctx->neural_ctx, &g_neural_cfg,
+                    ctx->t_buf, t_len, 0u,
+                    ctx->q_rc,  q_len, 0u,
+                    ctx->t_buf, ctx->q_rc, t_encoded, &cnt_m
+                );
+                for (alignel *a = al_minus; a != NULL; a = a->next) sum_m += a->s;
+            }
+            if (collect_timing) ctx->stats.neural_s += now_sec() - tn0;
+
+            if (al_plus != NULL && (al_minus == NULL || sum_p >= sum_m)) {
+                if (al_minus) free_align_list(al_minus);
+                init_light_seq(&query, ctx->q_fwd, q_len, q_name, rcf_forward);
+                double to0 = collect_timing ? now_sec() : 0.0;
+                int n_out = append_paf_wfmash_direct(ctx, al_plus, &target, &query,
+                                                     q_full_len, q_beg, t_full_len, t_beg, out);
+                free_align_list(al_plus);
+                if (collect_timing) ctx->stats.output_s += now_sec() - to0;
+                ctx->stats.n_aligns += (uint64_t)n_out;
+                ctx->stats.n_neural_rescued += (uint64_t)cnt_p;
+                total_aligns += n_out;
+            } else if (al_minus != NULL) {
+                if (al_plus) free_align_list(al_plus);
+                init_light_seq(&query, ctx->q_rc, q_len, q_name, rcf_revcomp);
+                double to0 = collect_timing ? now_sec() : 0.0;
+                int n_out = append_paf_wfmash_direct(ctx, al_minus, &target, &query,
+                                                     q_full_len, q_beg, t_full_len, t_beg, out);
+                free_align_list(al_minus);
+                if (collect_timing) ctx->stats.output_s += now_sec() - to0;
+                ctx->stats.n_aligns += (uint64_t)n_out;
+                ctx->stats.n_neural_rescued += (uint64_t)cnt_m;
+                total_aligns += n_out;
+            }
+        }
     }
 
     return total_aligns;

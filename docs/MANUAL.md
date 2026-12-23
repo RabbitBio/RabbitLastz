@@ -195,6 +195,7 @@ All upstream `lastz 1.04.60` flags are supported (`./rabbitlastz --help=full` pr
 | | `--masking=<N>` | off | Dynamically mask target bases covered more than `N` times. |
 | | `--self` / `--[no]mirror` / `--notrivial` | off | Self-alignment mode (natively accelerated via upper-triangle CSR binary-search pruning, with symmetric mirroring and trivial-diagonal suppression). |
 | **In-Memory Soft-Masking** | `--red-mask[=vanilla]` | off | Single-pass in-memory multithreaded + SIMD `Red` repeat soft-masking for raw/unmasked assemblies (defaults to Progressive Cactus `-cap 99.8 -sketch 1`; `=vanilla` runs standard Red without cap/sketch). |
+| **Neural Homology Rescue** | `--[no]neural-rescue`, `-N`, `--neural-min-prob=<P>` | off (`0.90`) | Stage-2 embedded `INT8` 1D Dilated CNN + compositional self-bias residual Smith–Waterman rescue inside syntenically bracketed `40 bp–16 Kbp` micro-gaps with Gumbel EVD posterior gating (`P >= 0.90`, `FDR <= 0.2%`). Rescued PAF lines append `nr:i:1`. |
 
 ### 3.5 Output Formats
 
@@ -233,6 +234,7 @@ rabbitlastz-fill [options] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-o FILE` | `stdout` | Output `PAF:wfmash` file path. |
 | `-p FILE` | none | Concurrently prepend `FastGA` backbone `PAF[.gz]` into `-o` using zero-copy kernel `copy_file_range` (eliminates separate `cat` step). |
 | `-R`, `--red-mask` | off | Single-pass in-memory whole-genome multithreaded + SIMD `Red` repeat soft-masking for raw/unmasked assemblies (executed in-place on `seq_pool` prior to NUMA replication; zero temporary files). |
+| `-N`, `--neural-rescue`, `--neural-min-prob=FLOAT` | off (`0.90`) | Stage-2 embedded `INT8` 1D Dilated CNN distant-homology rescue inside syntenic `alngap` micro-gaps (`40 bp–16 Kbp`), gated by length-compensated Gumbel EVD posterior probability (`>= 0.90`); rescued PAF lines append `nr:i:1`. |
 | `-P` | off | Collect and print 5-stage aggregate worker CPU-second breakdown (`prep`, `postab`, `seed+xdrop`, `gapped`, `output`) to `stderr`. |
 | `-v INT` | `0` | Verbosity level. |
 | `-w STR` | ignored | Accepted and ignored for command-line drop-in compatibility with `alnfill -w`. |

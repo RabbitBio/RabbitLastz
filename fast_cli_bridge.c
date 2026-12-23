@@ -22,6 +22,7 @@
 
 #include "fast_cli_bridge.h"
 #include "fast_red.h"
+#include "fast_neural_rescue.h"
 #include "fasta_io.h"
 
 #include "utilities.h"
@@ -235,6 +236,41 @@ void fast_lastz_cli_apply_red_mask(seq *s, const char *role) {
         rec.len = (uint32_t)s->len;
         fast_red_mask_records(&rec, 1u, &cfg, NULL, role);
     }
+}
+
+static FastNeuralConfig g_cli_neural_cfg = { 0, 0.90, 40u, 16384u };
+static _Thread_local FastNeuralCtx *tls_cli_nr_ctx = NULL;
+
+void fast_lastz_cli_set_neural_rescue(int enabled, double min_prob) {
+    g_cli_neural_cfg.enabled = (enabled != 0) ? 1 : 0;
+    if (min_prob > 0.0 && min_prob <= 1.0) g_cli_neural_cfg.min_prob = min_prob;
+}
+
+int fast_lastz_cli_get_neural_rescue(void) {
+    return g_cli_neural_cfg.enabled;
+}
+
+alignel *fast_lastz_cli_neural_rescue_list(seq *target, seq *query, alignel *alignList, int use_mt) {
+    if (__builtin_expect(!g_cli_neural_cfg.enabled, 1) || alignList == NULL || target == NULL || query == NULL)
+        return alignList;
+    if (target->v == NULL || query->v == NULL || target->len < g_cli_neural_cfg.min_gap_bp || query->len < g_cli_neural_cfg.min_gap_bp)
+        return alignList;
+
+    int nth = use_mt ? fast_lastz_cli_get_threads() : 1;
+    FastNeuralCtx *lctx = NULL;
+    if (nth < 2) {
+        if (!tls_cli_nr_ctx) tls_cli_nr_ctx = fast_neural_ctx_create();
+        lctx = tls_cli_nr_ctx;
+    }
+    uint64_t nr_cnt = 0ULL;
+    return fast_neural_rescue_weave_align_list(
+        lctx, &g_cli_neural_cfg, alignList,
+        target->v, (uint32_t)target->len,
+        query->v,  (uint32_t)query->len,
+        0, 0, 0,
+        nth, (nth >= 2) ? fast_lastz_cli_parallel_run : NULL,
+        &nr_cnt
+    );
 }
 
 void fast_lastz_cli_set_threads(int n) {

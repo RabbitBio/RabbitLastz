@@ -12,14 +12,19 @@ typedef struct {
     double postab_s;
     double seed_s;
     double gapped_s;
+    double neural_s;
     double output_s;
     uint64_t n_intervals;
     uint64_t n_hsps;
     uint64_t n_aligns;
+    uint64_t n_neural_rescued;
 } FastLastzStats;
 
 // Call once globally before spawning worker threads
 void fast_lastz_global_init(void);
+
+// Configure optional Stage-2 syntenic micro-gap neural rescue (default off: enabled=0)
+void fast_lastz_set_neural_rescue(int enabled, double min_prob);
 
 // Per-thread reusable context (zero per-interval mmap/calloc)
 FastLastzCtx *fast_lastz_ctx_create(void);

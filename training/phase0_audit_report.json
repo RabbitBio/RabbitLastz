@@ -1,0 +1,127 @@
+{
+  "holdout_chromosomes": [
+    "chr15",
+    "chr19",
+    "chr21",
+    "chr23",
+    "chr24"
+  ],
+  "val_chromosomes": [
+    "chr14",
+    "chr18",
+    "chr20",
+    "chr22",
+    "chr26",
+    "chr28"
+  ],
+  "endpoints": {
+    "taeGut2": {
+      "n_syntenic_microgaps": 268976,
+      "n_dropout_microgaps": 185673,
+      "dropout_projected_bp": 38167129,
+      "dropout_cds_bp": 255226,
+      "dropout_cpg_bp": 557652,
+      "dropout_cnee_bp": 37441239,
+      "gc_bins_dropout": {
+        "lt50": 200877,
+        "50_65": 48742,
+        "65_75": 4468,
+        "ge75": 758
+      },
+      "gc_bins_direct": {
+        "lt50": 19857,
+        "50_65": 2819,
+        "65_75": 332,
+        "ge75": 126
+      },
+      "cds_exon_recall": {
+        "HOLDOUT": {
+          "total_cds_exons": 15446,
+          "direct_recalled": 12584,
+          "bridge_union_recalled": 13149,
+          "recoverable_dropout_cds": 565,
+          "high_gc70_cds_exons": 1015,
+          "high_gc70_direct_recalled": 437,
+          "high_gc70_bridge_union_recalled": 456,
+          "high_gc70_recoverable_dropout_cds": 19
+        },
+        "TRAIN_VAL": {
+          "total_cds_exons": 161378,
+          "direct_recalled": 132863,
+          "bridge_union_recalled": 136921,
+          "recoverable_dropout_cds": 4058,
+          "high_gc70_cds_exons": 8358,
+          "high_gc70_direct_recalled": 3546,
+          "high_gc70_bridge_union_recalled": 3691,
+          "high_gc70_recoverable_dropout_cds": 145
+        }
+      },
+      "identity_quantiles": {
+        "p10": 0.5714,
+        "p50": 0.6688,
+        "p90": 0.7468
+      }
+    },
+    "ficAlb2": {
+      "n_syntenic_microgaps": 277473,
+      "n_dropout_microgaps": 190938,
+      "dropout_projected_bp": 45027476,
+      "dropout_cds_bp": 375596,
+      "dropout_cpg_bp": 736758,
+      "dropout_cnee_bp": 43959429,
+      "gc_bins_dropout": {
+        "lt50": 220709,
+        "50_65": 53525,
+        "65_75": 5059,
+        "ge75": 855
+      },
+      "gc_bins_direct": {
+        "lt50": 19914,
+        "50_65": 2974,
+        "65_75": 440,
+        "ge75": 113
+      },
+      "cds_exon_recall": {
+        "HOLDOUT": {
+          "total_cds_exons": 15446,
+          "direct_recalled": 13334,
+          "bridge_union_recalled": 13902,
+          "recoverable_dropout_cds": 568,
+          "high_gc70_cds_exons": 1015,
+          "high_gc70_direct_recalled": 487,
+          "high_gc70_bridge_union_recalled": 512,
+          "high_gc70_recoverable_dropout_cds": 25
+        },
+        "TRAIN_VAL": {
+          "total_cds_exons": 161378,
+          "direct_recalled": 136309,
+          "bridge_union_recalled": 140241,
+          "recoverable_dropout_cds": 3932,
+          "high_gc70_cds_exons": 8358,
+          "high_gc70_direct_recalled": 3374,
+          "high_gc70_bridge_union_recalled": 3519,
+          "high_gc70_recoverable_dropout_cds": 145
+        }
+      },
+      "identity_quantiles": {
+        "p10": 0.5714,
+        "p50": 0.6689,
+        "p90": 0.75
+      }
+    }
+  },
+  "dataset_sizes": {
+    "TRAIN": {
+      "pos": 469087,
+      "neg": 938174
+    },
+    "VAL": {
+      "pos": 35960,
+      "neg": 71920
+    },
+    "HOLDOUT": {
+      "pos": 29905,
+      "neg": 59810
+    }
+  }
+}

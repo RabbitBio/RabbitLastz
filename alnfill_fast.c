@@ -763,6 +763,10 @@ static void print_usage(FILE *f) {
         "  -o FILE       output PAF file [stdout]\n"
         "  -p FILE       prepend FastGA backbone PAF[.gz] directly into output (zero-copy merge)\n"
         "  -R,--red-mask in-memory Red repeat soft-masking for raw/unmasked assemblies (single-pass I/O)\n"
+        "  -N,--neural-rescue\n"
+        "                Stage-2 INT8 CNN distant-homology rescue in syntenic micro-gaps (tags nr:i:1)\n"
+        "  --neural-min-prob=FLOAT\n"
+        "                posterior homology gate for neural rescue [0.90]\n"
         "  -w STR        ignored (in-process, zero temp files; accepted for drop-in compat)\n"
         "  -z STR        ignored (in-process engine; accepted for drop-in compat)\n"
         "  -P            collect and print per-stage timing breakdown\n"
@@ -786,6 +790,8 @@ int main(int argc, char **argv) {
     int collect_timing = 0;
     int verbose = 0;
     int red_mode = 0; // 0: off (default bit-exact); 1: Red + Cactus cap/sketch; 2: vanilla Red
+    int neural_mode = 0;
+    double neural_min_prob = 0.90;
 
     int dst_argc = 1;
     for (int i = 1; i < argc; i++) {
@@ -799,18 +805,36 @@ int main(int argc, char **argv) {
             red_mode = 2;
             continue;
         }
+        if (strcmp(argv[i], "--neural-rescue") == 0) {
+            neural_mode = 1;
+            continue;
+        }
+        if (strcmp(argv[i], "--noneural-rescue") == 0) {
+            neural_mode = 0;
+            continue;
+        }
+        if (strncmp(argv[i], "--neural-min-prob=", 18) == 0) {
+            neural_mode = 1;
+            neural_min_prob = atof(argv[i] + 18);
+            if (neural_min_prob <= 0.0 || neural_min_prob > 1.0) {
+                fprintf(stderr, "[E::rabbitlastz-fill] --neural-min-prob must be in (0, 1]\n");
+                return 1;
+            }
+            continue;
+        }
         argv[dst_argc++] = argv[i];
     }
     argc = dst_argc;
     argv[argc] = NULL;
 
     int opt;
-    while ((opt = getopt(argc, argv, "t:o:p:w:z:v:RPVh")) != -1) {
+    while ((opt = getopt(argc, argv, "t:o:p:w:z:v:RNPVh")) != -1) {
         switch (opt) {
             case 't': n_threads = atoi(optarg); break;
             case 'o': out_path = optarg; break;
             case 'p': backbone_paf = optarg; break;
             case 'R': red_mode = 1; break;
+            case 'N': neural_mode = 1; break;
             case 'w': break;
             case 'z': break;
             case 'v': verbose = atoi(optarg); break;
@@ -841,6 +865,7 @@ int main(int argc, char **argv) {
     }
 
     fast_lastz_global_init();
+    fast_lastz_set_neural_rescue(neural_mode, neural_min_prob);
 
     // Pin main & loader threads to NUMA node 0 so initial 2 MiB hugepages land natively on node 0!
     if (topo.n_nodes >= 2 && topo.node_ncpus[0] > 0) {
@@ -1003,16 +1028,18 @@ int main(int argc, char **argv) {
 
     if (out_fd != STDOUT_FILENO) close(out_fd);
 
-    uint64_t tot_hsps = 0, tot_aligns = 0;
-    double sum_prep = 0, sum_postab = 0, sum_seed = 0, sum_gap = 0, sum_out = 0;
+    uint64_t tot_hsps = 0, tot_aligns = 0, tot_neural = 0;
+    double sum_prep = 0, sum_postab = 0, sum_seed = 0, sum_gap = 0, sum_neural = 0, sum_out = 0;
     double min_w = 1e9, max_w = 0, sum_w = 0;
     for (int t = 0; t < effective_threads; t++) {
         tot_hsps   += wargs[t].stats.n_hsps;
         tot_aligns += wargs[t].stats.n_aligns;
+        tot_neural += wargs[t].stats.n_neural_rescued;
         sum_prep   += wargs[t].stats.prep_s;
         sum_postab += wargs[t].stats.postab_s;
         sum_seed   += wargs[t].stats.seed_s;
         sum_gap    += wargs[t].stats.gapped_s;
+        sum_neural += wargs[t].stats.neural_s;
         sum_out    += wargs[t].stats.output_s;
         if (wargs[t].worker_sec < min_w) min_w = wargs[t].worker_sec;
         if (wargs[t].worker_sec > max_w) max_w = wargs[t].worker_sec;
@@ -1020,19 +1047,37 @@ int main(int argc, char **argv) {
     }
 
     double t_total = now_sec() - t_start;
-    fprintf(stderr,
-        "[M::rabbitlastz-fill] threads=%d numa_nodes=%d (clone=%.2fs) align_wall=%.3fs total_wall=%.3fs | "
-        "worker_sec min/avg/max=%.2f/%.2f/%.2fs | HSPs=%llu Aligns=%llu | PeakRSS=%.2f GB\n",
-        effective_threads, n_active_nodes, t_numa, t_aln, t_total,
-        min_w, sum_w / effective_threads, max_w,
-        (unsigned long long)tot_hsps, (unsigned long long)tot_aligns, peak_rss_gb());
-    if (collect_timing) {
-        double stot = sum_prep + sum_postab + sum_seed + sum_gap + sum_out + 1e-9;
+    if (neural_mode > 0) {
         fprintf(stderr,
-            "[M::rabbitlastz-fill] stage CPU-s: prep=%.2f(%.1f%%) postab=%.2f(%.1f%%) seed+xdrop=%.2f(%.1f%%) gapped=%.2f(%.1f%%) output=%.2f(%.1f%%)\n",
-            sum_prep, 100.0*sum_prep/stot, sum_postab, 100.0*sum_postab/stot,
-            sum_seed, 100.0*sum_seed/stot, sum_gap, 100.0*sum_gap/stot,
-            sum_out, 100.0*sum_out/stot);
+            "[M::rabbitlastz-fill] threads=%d numa_nodes=%d (clone=%.2fs) align_wall=%.3fs total_wall=%.3fs | "
+            "worker_sec min/avg/max=%.2f/%.2f/%.2fs | HSPs=%llu Aligns=%llu NeuralRescued=%llu | PeakRSS=%.2f GB\n",
+            effective_threads, n_active_nodes, t_numa, t_aln, t_total,
+            min_w, sum_w / effective_threads, max_w,
+            (unsigned long long)tot_hsps, (unsigned long long)tot_aligns,
+            (unsigned long long)tot_neural, peak_rss_gb());
+    } else {
+        fprintf(stderr,
+            "[M::rabbitlastz-fill] threads=%d numa_nodes=%d (clone=%.2fs) align_wall=%.3fs total_wall=%.3fs | "
+            "worker_sec min/avg/max=%.2f/%.2f/%.2fs | HSPs=%llu Aligns=%llu | PeakRSS=%.2f GB\n",
+            effective_threads, n_active_nodes, t_numa, t_aln, t_total,
+            min_w, sum_w / effective_threads, max_w,
+            (unsigned long long)tot_hsps, (unsigned long long)tot_aligns, peak_rss_gb());
+    }
+    if (collect_timing) {
+        double stot = sum_prep + sum_postab + sum_seed + sum_gap + sum_neural + sum_out + 1e-9;
+        if (neural_mode > 0) {
+            fprintf(stderr,
+                "[M::rabbitlastz-fill] stage CPU-s: prep=%.2f(%.1f%%) postab=%.2f(%.1f%%) seed+xdrop=%.2f(%.1f%%) gapped=%.2f(%.1f%%) neural=%.2f(%.1f%%) output=%.2f(%.1f%%)\n",
+                sum_prep, 100.0*sum_prep/stot, sum_postab, 100.0*sum_postab/stot,
+                sum_seed, 100.0*sum_seed/stot, sum_gap, 100.0*sum_gap/stot,
+                sum_neural, 100.0*sum_neural/stot, sum_out, 100.0*sum_out/stot);
+        } else {
+            fprintf(stderr,
+                "[M::rabbitlastz-fill] stage CPU-s: prep=%.2f(%.1f%%) postab=%.2f(%.1f%%) seed+xdrop=%.2f(%.1f%%) gapped=%.2f(%.1f%%) output=%.2f(%.1f%%)\n",
+                sum_prep, 100.0*sum_prep/stot, sum_postab, 100.0*sum_postab/stot,
+                sum_seed, 100.0*sum_seed/stot, sum_gap, 100.0*sum_gap/stot,
+                sum_out, 100.0*sum_out/stot);
+        }
     }
 
     for (int nd = 0; nd < topo.n_nodes; nd++) {

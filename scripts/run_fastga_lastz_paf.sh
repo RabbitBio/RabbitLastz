@@ -12,6 +12,7 @@ THREADS="$(nproc 2>/dev/null || echo 16)"
 WORKDIR=""
 KEEP_TMP=0
 RED_MASK=0
+NEURAL_RESCUE=0
 MAF_OUT=""
 BIN_DIR="${FASTGA_BIN_DIR:-}"
 ALNFILL_BIN="${ALNFILL_BIN:-${FAST_LASTZ_DIR}/rabbitlastz-fill}"
@@ -33,12 +34,13 @@ Options:
   -w DIR     Working directory for temporary GDB/GIX/backbone files [mktemp]
   -m FILE    Also run PAFtoPSL + UCSC Chain/Net pipeline to produce syntenic MAF
   -R         Enable single-pass in-memory Red soft-masking in rabbitlastz-fill for raw assemblies
+  -N         Enable Stage-2 INT8 CNN distant-homology rescue in syntenic micro-gaps (tags nr:i:1)
   -k         Keep temporary working directory
   -h         Show this help message
 EOF
 }
 
-while getopts ":t:b:a:w:m:Rkh" opt; do
+while getopts ":t:b:a:w:m:RNkh" opt; do
     case "${opt}" in
         t) THREADS="${OPTARG}" ;;
         b) BIN_DIR="${OPTARG}" ;;
@@ -46,6 +48,7 @@ while getopts ":t:b:a:w:m:Rkh" opt; do
         w) WORKDIR="${OPTARG}" ;;
         m) MAF_OUT="${OPTARG}" ;;
         R) RED_MASK=1 ;;
+        N) NEURAL_RESCUE=1 ;;
         k) KEEP_TMP=1 ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 1 ;;
@@ -154,6 +157,9 @@ echo "[3/3] Filling gaps & merging PAF via rabbitlastz-fill..." >&2
 FILL_EXTRA_ARGS=()
 if [[ "${RED_MASK}" -eq 1 ]]; then
     FILL_EXTRA_ARGS+=("-R")
+fi
+if [[ "${NEURAL_RESCUE}" -eq 1 ]]; then
+    FILL_EXTRA_ARGS+=("-N")
 fi
 "${ALNFILL_BIN}" "${FILL_EXTRA_ARGS[@]}" -t "${THREADS}" -p "${WORKDIR}/Query_Target.paf" -o "${OUT_PAF}" \
     "${REF_FA}" "${QRY_FA}" "${WORKDIR}/intervals.txt"

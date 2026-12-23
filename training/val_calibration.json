@@ -1,0 +1,19 @@
+{
+  "val_positives": 35960,
+  "val_negatives": 71920,
+  "kappa_evd": 45.7502,
+  "lambda_evd": 0.009857,
+  "theta_mid": 342.5168,
+  "eff_cutoff_p90": 565.4381,
+  "min_raw_sw_floor": 1500,
+  "val_recall_at_p90": 0.6652,
+  "val_fdr_at_p90": 0.001169,
+  "val_fpr_at_p90": 0.000389,
+  "val_high_gc70_recall": 0.2761,
+  "val_high_gc70_fpr": 0.0,
+  "beta_q7": 58,
+  "alpha_q7": 11,
+  "gamma_q14": -837,
+  "gap_open": 320,
+  "gap_extend": 28
+}

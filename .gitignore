@@ -17,3 +17,10 @@
 
 # Local manuscript workspace mirror
 /paper/
+
+# Offline training datasets, annotations, and checkpoints
+__pycache__/
+*.pyc
+*.npz
+*.pt
+/training/annotations/

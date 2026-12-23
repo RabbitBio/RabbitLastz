@@ -84,6 +84,9 @@ make install PREFIX=/usr/local
 
 # Raw / unmasked de-novo assemblies: single-pass in-memory Red repeat soft-masking (--red-mask)
 ./rabbitlastz -t 32 --red-mask "raw_target.fa.gz[multiple]" "raw_query.fa.gz[multiple]" --format=maf > raw_alignments.maf
+
+# Distant-homology syntenic micro-gap neural rescue (--neural-rescue; PAF records carry nr:i:1)
+./rabbitlastz -t 32 --neural-rescue target.fa.gz query.fa.gz --format=PAF:wfmash > rescued.paf
 ```
 
 ### 3. Zero-Configuration Drop-In for Progressive Cactus
@@ -110,6 +113,10 @@ cactus-hal2maf ./jobStore ./alignment.hal ./alignment.maf.gz --refGenome galGal6
 # For raw / unmasked assemblies (no prior RepeatMasker/Red needed — single-pass in-memory Red masking via -R):
 ./scripts/run_fastga_lastz_paf.sh -R -t 72 raw_ref.fa.gz raw_qry.fa.gz whole_genome.paf
 ./rabbitlastz-fill -R -t 72 -p backbone.paf -o whole_genome.paf raw_ref.fa.gz raw_qry.fa.gz intervals.txt
+
+# Enable Stage-2 INT8 CNN distant-homology rescue in syntenic micro-gaps (-N; rescued PAF rows carry nr:i:1):
+./scripts/run_fastga_lastz_paf.sh -N -t 72 ref.fa.gz qry.fa.gz whole_genome_rescued.paf
+./rabbitlastz-fill -N -t 72 -p backbone.paf -o whole_genome_rescued.paf ref.fa.gz qry.fa.gz intervals.txt
 ```
 
 ### 5. Automated Regression Tests & Benchmark Reproducibility

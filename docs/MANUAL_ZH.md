@@ -146,6 +146,7 @@ rabbitlastz <目标序列[[起始..终止]]][动作修饰符] [<查询序列[[�
 | **数量截断** | `--queryhspbest=<N>` | 关闭 | 每条查询序列仅保留得分最高的前 `N` 个 HSP。 |
 | | `--self` / `--[no]mirror` / `--notrivial` | 关闭 | 自比对模式（`v1.1` 原生支持上三角 CSR 二分剪枝与多线程加速，含镜像与对角线自身剔除）。 |
 | **在线软掩蔽** | `--red-mask[=vanilla]` | 关闭 | 针对未做软掩蔽的原始组装（raw assembly），在内存中单遍 IO 完成多线程 + SIMD `Red` 重复序列软掩蔽（默认启用 Cactus `v4.0.0` 的 `-cap 99.8 -sketch 1` 增强模式，`=vanilla` 为标准 Red）。 |
+| **远同源神经救援** | `--[no]neural-rescue`, `-N`, `--neural-min-prob=<P>` | 关闭 (`0.90`) | 在共线锚点夹持的 `40 bp–16 Kbp` 微空洞内启用内置零依赖 `INT8` 1D 空洞膨胀卷积 + 局部 GC 自适应偏置残差带状 DP 与 Gumbel EVD 后验门控（默认 `P >= 0.90`，`FDR <= 0.2%`）；救回的 PAF 记录末尾附带 `nr:i:1` 标签。 |
 
 ### 3.5 输出格式说明
 
@@ -179,6 +180,7 @@ rabbitlastz-fill [选项] <ref.fa[.gz]> <qry.fa[.gz]> <intervals.txt[.gz]>
 | `-o FILE` | 标准输出 `stdout` | 输出 `PAF:wfmash` 文件路径。 |
 | `-p FILE` | 无 | 在加载 FASTA 的同时，通过内核零拷贝 `copy_file_range` 并发将 `FastGA` 骨架 `PAF[.gz]` 合并至输出文件头部。 |
 | `-R`, `--red-mask` | 关闭 | 针对未软掩蔽的原始组装（raw assembly），在 `seq_pool` 加载完成后、NUMA 克隆前原地完成全基因组多线程 + SIMD `Red` 软掩蔽（单遍读 IO、零临时磁盘文件）。 |
+| `-N`, `--neural-rescue`, `--neural-min-prob=FLOAT` | 关闭 (`0.90`) | 对 `alngap` 共线微空洞（`40 bp–16 Kbp`）执行二阶段内置 `INT8` 1D 卷积远同源救援（经 Gumbel EVD 后验概率门控 `>= 0.90`），救回的 PAF 行附加 `nr:i:1` 标签。 |
 | `-P` | 关闭 | 向 `stderr` 输出五阶段 CPU 秒剖析（`prep`、`postab`、`seed+xdrop`、`gapped`、`output`）及各线程负载均衡统计。 |
 | `-w STR` / `-z STR` | 忽略 | 为兼容原版 `alnfill` 命令行参数保留的占位选项（单进程内存执行无需临时目录或外部路径）。 |
 | `-V` / `-h` | — | 打印版本号 / 帮助信息。 |

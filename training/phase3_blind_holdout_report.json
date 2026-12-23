@@ -1,0 +1,326 @@
+{
+  "holdout_chromosomes": [
+    "chr15",
+    "chr19",
+    "chr21",
+    "chr23",
+    "chr24"
+  ],
+  "exp_a_microgap_crops_fdr_vs_baselines": {
+    "Default_LASTZ_3000": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 534,
+      "fp": 0,
+      "recall_pct": 1.79,
+      "fpr_pct": 0.0,
+      "fdr_pct": 0.0,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 4,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 0.82,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 0.085
+    },
+    "RabbitLastz_NeuralRescue_p90": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 19623,
+      "fp": 15,
+      "recall_pct": 65.62,
+      "fpr_pct": 0.0251,
+      "fdr_pct": 0.0764,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 134,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 27.35,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 1.393
+    },
+    "RabbitLastz_NeuralRescue_p85": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 20169,
+      "fp": 23,
+      "recall_pct": 67.44,
+      "fpr_pct": 0.0385,
+      "fdr_pct": 0.1139,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 140,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 28.57,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 1.403
+    },
+    "RabbitLastz_NeuralRescue_p95": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 18715,
+      "fp": 14,
+      "recall_pct": 62.58,
+      "fpr_pct": 0.0234,
+      "fdr_pct": 0.0748,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 122,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 24.9,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 1.387
+    },
+    "Naive_LASTZ_2200": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 4004,
+      "fp": 0,
+      "recall_pct": 13.39,
+      "fpr_pct": 0.0,
+      "fdr_pct": 0.0,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 16,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 3.27,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 2.947
+    },
+    "Naive_LASTZ_1800": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 6788,
+      "fp": 0,
+      "recall_pct": 22.7,
+      "fpr_pct": 0.0,
+      "fdr_pct": 0.0,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 43,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 8.78,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 2.686
+    },
+    "Naive_LASTZ_1800_Trans2": {
+      "n_pos": 29905,
+      "n_neg": 59810,
+      "tp": 8088,
+      "fp": 0,
+      "recall_pct": 27.05,
+      "fpr_pct": 0.0,
+      "fdr_pct": 0.0,
+      "high_gc70_n_pos": 490,
+      "high_gc70_n_neg": 2115,
+      "high_gc70_tp": 52,
+      "high_gc70_fp": 0,
+      "high_gc70_recall_pct": 10.61,
+      "high_gc70_fpr_pct": 0.0,
+      "high_gc70_fdr_pct": 0.0,
+      "eval_wall_s": 4.128
+    }
+  },
+  "exp_b_standalone_rabbitlastz_5chrs": {
+    "homologous_5chrs": {
+      "Default_RabbitLastz": {
+        "total_blocks": 16358,
+        "neural_rescued_blocks": 0,
+        "total_covered_bp": 28612855,
+        "neural_rescued_bp": 0,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 12408,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 451,
+        "stepping_stone_dropouts_total": 14121,
+        "stepping_stone_dropouts_rescued": 9791,
+        "stepping_stone_cds_rescued": 221,
+        "stepping_stone_cnee_rescued": 9570,
+        "stepping_stone_high_gc70_rescued": 160,
+        "wall_s_t32": 4.93
+      },
+      "Naive_Lowered_1800": {
+        "total_blocks": 126276,
+        "neural_rescued_blocks": 0,
+        "total_covered_bp": 30628567,
+        "neural_rescued_bp": 0,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 12863,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 547,
+        "stepping_stone_dropouts_total": 14121,
+        "stepping_stone_dropouts_rescued": 11378,
+        "stepping_stone_cds_rescued": 269,
+        "stepping_stone_cnee_rescued": 11109,
+        "stepping_stone_high_gc70_rescued": 181,
+        "wall_s_t32": 8.032
+      },
+      "RabbitLastz_NeuralRescue": {
+        "total_blocks": 19964,
+        "neural_rescued_blocks": 3606,
+        "total_covered_bp": 28897701,
+        "neural_rescued_bp": 1001986,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 12452,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 460,
+        "stepping_stone_dropouts_total": 14121,
+        "stepping_stone_dropouts_rescued": 10455,
+        "stepping_stone_cds_rescued": 240,
+        "stepping_stone_cnee_rescued": 10215,
+        "stepping_stone_high_gc70_rescued": 164,
+        "wall_s_t32": 8.555
+      }
+    },
+    "non_homologous_5pairs_decoys": {
+      "Default_RabbitLastz": {
+        "total_blocks": 784,
+        "total_bp": 214189,
+        "extra_blocks_over_default": 0,
+        "extra_bp_over_default": 0,
+        "neural_nr_blocks": 0,
+        "neural_nr_bp": 0
+      },
+      "Naive_Lowered_1800": {
+        "total_blocks": 96936,
+        "total_bp": 4879275,
+        "extra_blocks_over_default": 96152,
+        "extra_bp_over_default": 4665086,
+        "neural_nr_blocks": 0,
+        "neural_nr_bp": 0
+      },
+      "RabbitLastz_NeuralRescue": {
+        "total_blocks": 838,
+        "total_bp": 219486,
+        "extra_blocks_over_default": 54,
+        "extra_bp_over_default": 5297,
+        "neural_nr_blocks": 54,
+        "neural_nr_bp": 5297
+      }
+    },
+    "determinism_t1_vs_t32": {
+      "chr24_sha256_t1": "63afd2ef66635b552723f1415f0a23dc83e00edd45c936e4aeed84ee92d233cf",
+      "chr24_sha256_t32": "63afd2ef66635b552723f1415f0a23dc83e00edd45c936e4aeed84ee92d233cf",
+      "identical": true,
+      "chr24_default_t1_s": 7.907,
+      "chr24_neural_t1_s": 16.828,
+      "chr24_neural_t32_s": 1.372
+    }
+  },
+  "exp_c_whole_genome_fastga_fill": {
+    "galGal6__taeGut2": {
+      "default_fill_wall_s": 77.096,
+      "neural_fill_wall_s": 125.43,
+      "overhead_pct": 62.69,
+      "whole_genome_nr_blocks": 227637,
+      "whole_genome_nr_target_bp": 36609723,
+      "paftopsl_verified": true,
+      "stderr_default": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=75.008s total_wall=77.066s | worker_sec min/avg/max=74.99/75.00/75.01s | HSPs=1445098 Aligns=503049 | PeakRSS=3.45 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=32.39(1.3%) postab=329.76(13.7%) seed+xdrop=1679.34(70.0%) gapped=354.88(14.8%) output=3.00(0.1%)"
+      ],
+      "stderr_neural": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=123.329s total_wall=125.386s | worker_sec min/avg/max=123.32/123.32/123.33s | HSPs=1445098 Aligns=730686 NeuralRescued=227637 | PeakRSS=3.45 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=30.05(0.8%) postab=311.62(7.9%) seed+xdrop=1594.22(40.4%) gapped=341.25(8.6%) neural=1665.29(42.2%) output=3.21(0.1%)"
+      ],
+      "blind_holdout_5chrs_default": {
+        "total_blocks": 35510,
+        "neural_rescued_blocks": 0,
+        "total_covered_bp": 25649651,
+        "neural_rescued_bp": 0,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 12802,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 457,
+        "stepping_stone_dropouts_total": 14121,
+        "stepping_stone_dropouts_rescued": 441,
+        "stepping_stone_cds_rescued": 118,
+        "stepping_stone_cnee_rescued": 323,
+        "stepping_stone_high_gc70_rescued": 4
+      },
+      "blind_holdout_5chrs_neural": {
+        "total_blocks": 47401,
+        "neural_rescued_blocks": 11891,
+        "total_covered_bp": 27026319,
+        "neural_rescued_bp": 1526536,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 12872,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 466,
+        "stepping_stone_dropouts_total": 14121,
+        "stepping_stone_dropouts_rescued": 6137,
+        "stepping_stone_cds_rescued": 197,
+        "stepping_stone_cnee_rescued": 5940,
+        "stepping_stone_high_gc70_rescued": 42
+      }
+    },
+    "galGal6__ficAlb2": {
+      "default_fill_wall_s": 83.006,
+      "neural_fill_wall_s": 123.129,
+      "overhead_pct": 48.34,
+      "whole_genome_nr_blocks": 194069,
+      "whole_genome_nr_target_bp": 33546461,
+      "paftopsl_verified": true,
+      "stderr_default": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=81.125s total_wall=82.976s | worker_sec min/avg/max=81.11/81.12/81.12s | HSPs=1296588 Aligns=637355 | PeakRSS=3.73 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=47.44(1.8%) postab=448.08(17.3%) seed+xdrop=1676.41(64.6%) gapped=419.86(16.2%) output=3.15(0.1%)"
+      ],
+      "stderr_neural": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=121.238s total_wall=123.086s | worker_sec min/avg/max=121.23/121.23/121.24s | HSPs=1296588 Aligns=831424 NeuralRescued=194069 | PeakRSS=3.71 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=44.62(1.2%) postab=429.45(11.1%) seed+xdrop=1618.13(41.7%) gapped=405.73(10.5%) neural=1377.47(35.5%) output=3.36(0.1%)"
+      ],
+      "blind_holdout_5chrs_default": {
+        "total_blocks": 38999,
+        "neural_rescued_blocks": 0,
+        "total_covered_bp": 26244906,
+        "neural_rescued_bp": 0,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 13556,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 517,
+        "stepping_stone_dropouts_total": 15784,
+        "stepping_stone_dropouts_rescued": 413,
+        "stepping_stone_cds_rescued": 143,
+        "stepping_stone_cnee_rescued": 270,
+        "stepping_stone_high_gc70_rescued": 5
+      },
+      "blind_holdout_5chrs_neural": {
+        "total_blocks": 50138,
+        "neural_rescued_blocks": 11139,
+        "total_covered_bp": 27678861,
+        "neural_rescued_bp": 1541186,
+        "refseq_cds_total": 15446,
+        "refseq_cds_recalled": 13695,
+        "high_gc70_cds_total": 1015,
+        "high_gc70_cds_recalled": 533,
+        "stepping_stone_dropouts_total": 15784,
+        "stepping_stone_dropouts_rescued": 5826,
+        "stepping_stone_cds_rescued": 262,
+        "stepping_stone_cnee_rescued": 5564,
+        "stepping_stone_high_gc70_rescued": 30
+      }
+    },
+    "aquChr2__taeGut2": {
+      "default_fill_wall_s": 110.085,
+      "neural_fill_wall_s": 159.084,
+      "overhead_pct": 44.51,
+      "whole_genome_nr_blocks": 81102,
+      "whole_genome_nr_target_bp": 9389103,
+      "paftopsl_verified": true,
+      "stderr_default": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=107.933s total_wall=110.054s | worker_sec min/avg/max=107.92/107.93/107.93s | HSPs=2829671 Aligns=521823 | PeakRSS=4.56 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=55.25(1.6%) postab=540.87(15.7%) seed+xdrop=2558.87(74.1%) gapped=295.63(8.6%) output=2.28(0.1%)"
+      ],
+      "stderr_neural": [
+        "[M::rabbitlastz-fill] threads=32 numa_nodes=1 (clone=0.00s) align_wall=156.922s total_wall=159.042s | worker_sec min/avg/max=156.91/156.92/156.92s | HSPs=2829671 Aligns=602925 NeuralRescued=81102 | PeakRSS=4.55 GB",
+        "[M::rabbitlastz-fill] stage CPU-s: prep=52.12(1.0%) postab=518.61(10.3%) seed+xdrop=2458.27(49.0%) gapped=287.24(5.7%) neural=1701.99(33.9%) output=2.34(0.0%)"
+      ]
+    }
+  }
+}
