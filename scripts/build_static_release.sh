@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-VERSION="${1:-v1.3.1}"
+VERSION="${1:-v1.4.0}"
 CC_BIN="${CC:-gcc}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 8)}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/dist}"

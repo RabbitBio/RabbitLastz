@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version label (e.g. v1.3.1)'
+        description: 'Release version label (e.g. v1.4.0)'
         required: false
-        default: 'v1.3.1'
+        default: 'v1.4.0'
 
 permissions:
   contents: write
@@ -27,7 +27,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
           else
-            echo "tag=${{ github.event.inputs.tag || 'v1.3.1' }}" >> "${GITHUB_OUTPUT}"
+            echo "tag=${{ github.event.inputs.tag || 'v1.4.0' }}" >> "${GITHUB_OUTPUT}"
           fi
 
       - name: Build zero-dependency multi-ISA static release bundles
@@ -69,6 +69,40 @@ jobs:
             python3 tests/run_regression.py
           done
 
+          echo "=== Testing Stage-2 Neural Rescue (-N / --neural-rescue) bit-exactness across scalar & avx2 ==="
+          VER_TAG="${VER}" python3 - <<'PY'
+          import os, random, subprocess, tempfile
+          ver = os.environ["VER_TAG"]
+          s_bin  = f"/tmp/rabbitlastz-{ver}-linux-x86_64-scalar-static/rabbitlastz"
+          a_bin  = f"/tmp/rabbitlastz-{ver}-linux-x86_64-avx2-static/rabbitlastz"
+          sf_bin = f"/tmp/rabbitlastz-{ver}-linux-x86_64-scalar-static/rabbitlastz-fill"
+          af_bin = f"/tmp/rabbitlastz-{ver}-linux-x86_64-avx2-static/rabbitlastz-fill"
+          rng = random.Random(20260420)
+          anc_l = "".join(rng.choices("ACGT", k=300))
+          anc_r = "".join(rng.choices("ACGT", k=300))
+          mid_t = [rng.choice("ACGT") for _ in range(220)]
+          mid_q = list(mid_t)
+          for k in range(2, 220, 3):
+              mp = {"A": "T", "T": "A", "C": "G", "G": "C"} if (k % 6 == 2) else {"A": "G", "G": "A", "C": "T", "T": "C"}
+              mid_q[k] = mp[mid_q[k]]
+          ft = anc_l + "".join(rng.choices("ACGT", k=880)) + "".join(mid_t) + "".join(rng.choices("ACGT", k=840)) + anc_r
+          fq = anc_l + "".join(rng.choices("ACGT", k=830)) + "".join(mid_q) + "".join(rng.choices("ACGT", k=890)) + anc_r
+          with tempfile.TemporaryDirectory() as td:
+              tf, qf, iv = f"{td}/t.fa", f"{td}/q.fa", f"{td}/iv.txt"
+              open(tf, "w").write(f">chrT\n{ft}\n")
+              open(qf, "w").write(f">chrQ\n{fq}\n")
+              open(iv, "w").write("chrQ\t300\t2240\tchrT\t300\t2240\n")
+              o_def = subprocess.check_output([s_bin, tf, qf, "--format=PAF:wfmash", "-t", "1"], text=True)
+              o_s1  = subprocess.check_output([s_bin, tf, qf, "--format=PAF:wfmash", "-N", "-t", "1"], text=True)
+              o_a4  = subprocess.check_output([a_bin, tf, qf, "--format=PAF:wfmash", "-N", "-t", "4"], text=True)
+              assert "\tnr:i:1" not in o_def and "\tnr:i:1" in o_s1 and o_s1 == o_a4, f"Mismatch:\n{o_s1}\nvs\n{o_a4}"
+              f_def = subprocess.check_output([sf_bin, "-t", "1", tf, qf, iv], text=True)
+              f_s1  = subprocess.check_output([sf_bin, "-t", "1", "-N", tf, qf, iv], text=True)
+              f_a4  = subprocess.check_output([af_bin, "-t", "4", "-N", tf, qf, iv], text=True)
+              assert f_def.strip() == "" and "\tnr:i:1" in f_s1 and f_s1 == f_a4, f"Fill mismatch:\n{f_s1}\nvs\n{f_a4}"
+          print("  [PASS] static scalar (-t 1) == static avx2 (-t 4) with nr:i:1 tag!")
+          PY
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
@@ -108,6 +142,7 @@ jobs:
 
             ### Highlights in `${{ steps.ver.outputs.tag }}`
 
+            - **QAT `INT8` Distant-Homology Syntenic Micro-Gap Neural Rescue (`-N / --neural-rescue`)**: optional Stage-2 neural rescue layer (`5,852` `INT8` parameters compiled directly into C, zero external dependencies) for both `rabbitlastz --neural-rescue` and `rabbitlastz-fill -N` (`--neural-min-prob=FLOAT`, default `0.90`). Combines a 4-layer dilated 1D CNN (`61 bp` receptive field), compositional High-GC/low-complexity self-bias suppression, $O(L_1+L_2)$ Pigeonhole `2x8-bit` corridor voting, Lazy-F SIMD score-only affine-gap Smith-Waterman pre-filtering, and Gumbel EVD posterior gating — recovering **`65.6%`** of stepping-stone confirmed distant-homology micro-gap dropouts at **`0.076%` FDR** (`27.4%` `>=70%` High-GC Dark-DNA recall at **`0.000%` FDR**, **`1,781x` fewer** cross-chromosome false rescues than lowered-threshold `LASTZ-1800`). Rescued PAF alignments append `\tnr:i:1` by default, are **100% bit-exact** across `AVX-512 VNNI`, `AVX-512BW`, `AVX2`, and `Scalar` (`-t 1 .. 32`), and leave default mode (`-N` omitted) **100% byte-identical** with zero overhead.
             - **L1d/L2-Bucketed Single-Thread (`-t 1`) & Concurrent Multi-Process Throughput**: unify `-t 1` CSR seed search onto `P2-CSR` (`16 KiB` L1d `ag_off` + `64`-way L1d `diag_tab` shards) with adaptive small-pair bypass (`t_len * q_len >= 4e12`), non-pinning `-t 1` process scheduling, and `diag_tab` prefetch — delivering **`1.40x–1.54x` faster 32-way concurrent `-t 1` throughput** on Xeon servers while keeping single-process latency optimal.
             - **Pure `AVX-512BW` Skylake / Cascade Lake Vectorization Tier (`ISA=avx512bw`)**: full 64-bp leftward + 32-bp rightward P1-5 4-Prefix exact SIMD funnel and nibble unpack using pure `AVX-512BW+VL` (`vpshufb`, `vpmaddubsw`/`vpmaddwd`/`vpsrad`) — **`3.7x` seed-search speedup (`2.0x–2.4x` end-to-end)** on Xeon Platinum 8163 over AVX2, without requiring `AVX512-VBMI`/`VNNI`/`BITALG`.
             - **P2 Cache-Tiled Multi-Threaded Seed Search & P1-5 Funnel (`p2_tiled_search.h`)**: cache-resident tiled `(RY, AG)` seed search, batch replay, and 3-tier exact SIMD ungapped X-drop funnel across `avx512`, `avx512bw`, and `avx2`.

@@ -1373,7 +1373,7 @@ void print_genpaf_align
 				else                fprintf (f, "NA");
 				break;
 			case genpafHspId:
-				fprintf (f, u64Fmt, (hspId & ~(1ULL << 63)));
+				fprintf (f, u64Fmt, (u64)(hspId & ~((u64)1 << 63)));
 				break;
 			case genpafPositionHash:
 				h = alignment_hash (beg1, end1, seq1->revCompFlags,
@@ -1978,7 +1978,7 @@ void print_genpaf_match
 				else                fprintf (f, "NA");
 				break;
 			case genpafHspId:
-				fprintf (f, u64Fmt, (hspId & ~(1ULL << 63)));
+				fprintf (f, u64Fmt, (u64)(hspId & ~((u64)1 << 63)));
 				break;
 			case genpafPositionHash:
 				h = alignment_hash (pos1, pos1+length, seq1->revCompFlags,
