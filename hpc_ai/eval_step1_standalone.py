@@ -391,6 +391,7 @@ def main():
     ap.add_argument("--repo-dir", required=True)
     ap.add_argument("--dataset-dir", required=True)
     ap.add_argument("--out-json", required=True)
+    ap.add_argument("--fast-sweep", action="store_true")
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="yzk_eval_step1_") as shm:
@@ -414,7 +415,12 @@ def main():
         ]
 
         ho_npz = os.path.join(args.dataset_dir, "twilight_blind_holdout_v1.npz")
-        isa_diffs, bins = verify_multi_isa_bit_exactness(args.repo_dir, ho_npz, shm)
+        if args.fast_sweep:
+            subprocess.check_call(["make", "-C", args.repo_dir, "-j32", "rabbitlastz"], stdout=subprocess.DEVNULL)
+            isa_diffs = {"fast_sweep": True}
+            bins = {"avx512": os.path.join(args.repo_dir, "rabbitlastz")}
+        else:
+            isa_diffs, bins = verify_multi_isa_bit_exactness(args.repo_dir, ho_npz, shm)
 
         # ====================================================================
         # Part 1: birds10 5 Blind-Holdout Microchromosomes + 5 Cross-Chr Decoys
@@ -442,22 +448,33 @@ def main():
             t_fa_map[c] = tf
             q_fa_map[c] = qf
 
-        # SHA-256 multi-ISA & multi-thread determinism test on chr21
-        _, _, h_avx512_t32 = run_rlz_paf(bins["avx512"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
-        _, _, h_avx512_t1  = run_rlz_paf(bins["avx512"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 1)
-        _, _, h_avx2_t32   = run_rlz_paf(bins["avx2"],   t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
-        _, _, h_scalar_t32 = run_rlz_paf(bins["scalar"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
-        print(f"  chr21 PAF SHA-256: avx512(-t32)={h_avx512_t32[:16]} avx512(-t1)={h_avx512_t1[:16]} "
-              f"avx2(-t32)={h_avx2_t32[:16]} scalar(-t32)={h_scalar_t32[:16]}", flush=True)
-        assert h_avx512_t32 == h_avx512_t1 == h_avx2_t32 == h_scalar_t32, "Multi-ISA / thread determinism mismatch!"
+        if args.fast_sweep:
+            h_avx512_t32 = h_avx512_t1 = h_avx2_t32 = h_scalar_t32 = "skipped_in_fast_sweep"
+            methods = [
+                ("default_lastz_3000",   []),
+                ("naive_lastz_1800",     ["--hspthresh=1800", "--gappedthresh=1800"]),
+                ("hpc_ai_engine_a_p050", ["--hpc-ai-rescue", "--hpc-ai-min-prob=0.50"]),
+                ("hpc_ai_full_p025",     ["--hpc-ai-full",   "--hpc-ai-min-prob=0.25"]),
+                ("hpc_ai_full_p050",     ["--hpc-ai-full",   "--hpc-ai-min-prob=0.50"]),
+                ("hpc_ai_full_p075",     ["--hpc-ai-full",   "--hpc-ai-min-prob=0.75"]),
+            ]
+        else:
+            # SHA-256 multi-ISA & multi-thread determinism test on chr21
+            _, _, h_avx512_t32 = run_rlz_paf(bins["avx512"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
+            _, _, h_avx512_t1  = run_rlz_paf(bins["avx512"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 1)
+            _, _, h_avx2_t32   = run_rlz_paf(bins["avx2"],   t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
+            _, _, h_scalar_t32 = run_rlz_paf(bins["scalar"], t_fa_map["chr21"], q_fa_map["chr21"], ["--hpc-ai-rescue"], 32)
+            print(f"  chr21 PAF SHA-256: avx512(-t32)={h_avx512_t32[:16]} avx512(-t1)={h_avx512_t1[:16]} "
+                  f"avx2(-t32)={h_avx2_t32[:16]} scalar(-t32)={h_scalar_t32[:16]}", flush=True)
+            assert h_avx512_t32 == h_avx512_t1 == h_avx2_t32 == h_scalar_t32, "Multi-ISA / thread determinism mismatch!"
 
-        methods = [
-            ("default_lastz_3000",          []),
-            ("naive_lastz_1800",            ["--hspthresh=1800", "--gappedthresh=1800"]),
-            ("classical_kimura_gc_chain",   ["--hpc-ai-classical-baseline"]),
-            ("hpc_ai_engine_a_int8_gemm",   ["--hpc-ai-rescue"]),
-            ("hpc_ai_full_engine_a_plus_b", ["--hpc-ai-full"]),
-        ]
+            methods = [
+                ("default_lastz_3000",          []),
+                ("naive_lastz_1800",            ["--hspthresh=1800", "--gappedthresh=1800"]),
+                ("classical_kimura_gc_chain",   ["--hpc-ai-classical-baseline"]),
+                ("hpc_ai_engine_a_int8_gemm",   ["--hpc-ai-rescue"]),
+                ("hpc_ai_full_engine_a_plus_b", ["--hpc-ai-full"]),
+            ]
 
         holdout_results = {}
         decoy_pairs = [(HOLDOUT_CHRS[i], HOLDOUT_CHRS[(i + 1) % len(HOLDOUT_CHRS)]) for i in range(len(HOLDOUT_CHRS))]
@@ -793,7 +810,7 @@ def main():
         # ====================================================================
         ho_b_npz = os.path.join(os.path.dirname(args.dataset_dir), "dataset_b/engine_b_blind_holdout_v1.npz")
         engine_b_holdout_stats = {}
-        if os.path.exists(ho_b_npz):
+        if (not args.fast_sweep) and os.path.exists(ho_b_npz):
             print("\n=== [Part 3] Engine B Blind-Holdout 0-Seed Window Evaluation (5,239 0-Seed Windows, 326 0-Seed CDS) ===", flush=True)
             bnpz = np.load(ho_b_npz)
             h_pt, h_pq, h_prt, h_prq, h_pm = bnpz["ho_pt"], bnpz["ho_pq"], bnpz["ho_prt"], bnpz["ho_prq"], bnpz["ho_pm"]

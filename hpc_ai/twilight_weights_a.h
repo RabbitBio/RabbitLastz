@@ -6,8 +6,8 @@
 #include <stdint.h>
 
 #define TWI_A_TOTAL_PARAMS   74241
-#define TWI_A_DEFAULT_PROB   0.0028
-#define TWI_A_DEFAULT_Q10    (-6016)
+#define TWI_A_DEFAULT_PROB   0.5000
+#define TWI_A_DEFAULT_Q10    (0)
 #define TWI_CLS_DEFAULT_Q10  (-30728)
 #define TWI_CLS_BIAS_Q10     (-171)
 

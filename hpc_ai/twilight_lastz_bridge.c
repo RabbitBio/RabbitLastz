@@ -17,7 +17,11 @@ static score   g_hpc_ai_hsp_floor = 1650;
 static int     g_hpc_ai_cal_score = 0;
 
 void twilight_hpc_ai_set_enabled(int enabled, double min_prob) {
-    g_hpc_ai_enabled = enabled; // 0=off, 1=Engine A INT8 GEMM, 2=Classical Kimura-GC + Collinear-Chain Baseline
+    if (enabled == 1 && g_hpc_ai_enabled == 3) {
+        // Keep `--hpc-ai-full` active when `--hpc-ai-min-prob=<p>` is also supplied
+    } else {
+        g_hpc_ai_enabled = enabled; // 0=off, 1=Engine A, 2=Classical, 3=Full A+B, 4=Engine B only
+    }
     if (min_prob > 0.0) g_hpc_ai_min_prob = min_prob;
     else if (!enabled)  g_hpc_ai_min_prob = 0.0;
 }
@@ -328,6 +332,16 @@ static double seq_dinuc_entropy(const u8 *s, uint32_t beg, uint32_t end) {
     return h;
 }
 
+static int is_mostly_softmasked_50pct(const u8 *s, uint32_t beg, uint32_t end) {
+    if (end <= beg) return 1;
+    uint32_t n_low = 0u, n_tot = end - beg;
+    for (uint32_t i = beg; i < end; i++) {
+        u8 c = s[i];
+        if ((c >= 'a' && c <= 'z') || c == 'N') n_low++;
+    }
+    return (n_low * 2u > n_tot) ? 1 : 0;
+}
+
 static alignel *run_engine_b_seedless_pass(
     seq       *target,
     u8        *targetRev,
@@ -347,16 +361,18 @@ static alignel *run_engine_b_seedless_pass(
     const uint32_t n16_t = t_len >> 4;
     const uint32_t n16_q = q_len >> 4;
     if (n16_t < 8u || n16_q < 8u) return alignList_cur;
+    const score main_gap_s = (params->gappedThreshold.t == 'S') ? params->gappedThreshold.s : params->hspThreshold.s;
 
     // Collect scan rectangles:
-    //   - If alignList_cur == NULL and chunk <= 1.25 Mbp x 1.25 Mbp: full blind L2-tiled Cactus chunk scan!
-    //   - If alignList_cur != NULL: build monotonic syntenic backbone & scan all unaligned gaps up to 256 Kbp + 32 Kbp flanks!
+    //   - If g_hpc_ai_enabled == 4 (`--hpc-ai-seedless-only`) and chunk <= 1.25 Mbp x 1.25 Mbp: full blind L2-tiled Cactus chunk scan!
+    //   - In `--hpc-ai-full` (mode 3): require a genuine >=3-anchor high-confidence (`s >= main_gap_s`, non-rescued Pass-1)
+    //     monotonic collinear chain, and only scan syntenic gaps <= 96 Kbp along that chain!
     uint32_t job_cap = 256u, n_jobs = 0u;
     TwiTileJob *jobs = (TwiTileJob *)calloc(job_cap, sizeof(TwiTileJob));
     if (!jobs) return alignList_cur;
 
     if (alignList_cur == NULL) {
-        if (t_len <= 1250000u && q_len <= 1250000u) {
+        if (g_hpc_ai_enabled == 4 && t_len <= 1250000u && q_len <= 1250000u) {
             const uint32_t strip = 512u;
             for (uint32_t u0 = 0u; u0 < n16_t; u0 += strip) {
                 uint32_t uc = (u0 + strip + 7u <= n16_t) ? (strip + 7u) : (n16_t - u0);
@@ -380,28 +396,58 @@ static alignel *run_engine_b_seedless_pass(
         if (boxes) {
             uint32_t k = 0u;
             for (const alignel *a = alignList_cur; a != NULL; a = a->next) {
+                // Only Pass-1 main-path high-confidence anchors (`nr` bits unset and `s >= main_gap_s`) can anchor syntenic gaps!
+                if ((a->hspId & ((1ULL << 63) | (1ULL << 62))) != 0ULL) continue;
                 uint32_t tb = (a->beg1 > 0u) ? (uint32_t)(a->beg1 - 1u) : 0u;
                 uint32_t te = (uint32_t)a->end1;
                 uint32_t qb = (a->beg2 > 0u) ? (uint32_t)(a->beg2 - 1u) : 0u;
                 uint32_t qe = (uint32_t)a->end2;
-                if (te > tb && qe > qb && a->s >= 2400) {
+                if (te > tb && qe > qb && a->s >= main_gap_s) {
                     boxes[k].tb = tb; boxes[k].te = te;
                     boxes[k].qb = qb; boxes[k].qe = qe;
                     boxes[k].s  = a->s;
                     k++;
                 }
             }
-            if (k > 0u) {
+            if (k >= 3u) {
                 qsort(boxes, k, sizeof(TwiSynBox), cmp_syn_box);
-                // Extract locally collinear gap pairs (`96 bp .. 262,144 bp`)
+                // Extract locally collinear gap pairs (`64 bp .. 98,304 bp`) backed by >=3 collinear main-path anchors!
                 for (uint32_t i = 0u; i < k; i++) {
-                    // Find nearest downstream box `j` with `boxes[j].tb >= boxes[i].te + 64` and `boxes[j].qb >= boxes[i].qe + 64`
                     for (uint32_t j = i + 1u; j < k && j <= i + 12u; j++) {
                         if (boxes[j].tb < boxes[i].te + 64u) continue;
                         if (boxes[j].qb < boxes[i].qe + 64u) continue;
                         uint32_t dt = boxes[j].tb - boxes[i].te;
                         uint32_t dq = boxes[j].qb - boxes[i].qe;
-                        if (dt <= 262144u && dq <= 262144u && dt <= 6u * dq + 4096u && dq <= 6u * dt + 4096u) {
+                        if (dt <= 98304u && dq <= 98304u && dt <= 3u * dq + 2048u && dq <= 3u * dt + 2048u) {
+                            // Verify a 3rd collinear anchor exists either upstream of `i` or downstream of `j` within 300 Kbp
+                            int has_third = 0;
+                            for (uint32_t m = (i > 24u ? i - 24u : 0u); m < i; m++) {
+                                if (boxes[m].te <= boxes[i].tb + 64u && boxes[m].qe <= boxes[i].qb + 64u) {
+                                    int64_t g_t = (int64_t)boxes[i].tb - (int64_t)boxes[m].te;
+                                    int64_t g_q = (int64_t)boxes[i].qb - (int64_t)boxes[m].qe;
+                                    int64_t dd  = g_t - g_q;
+                                    if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
+                                        has_third = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!has_third) {
+                                uint32_t m_hi = (j + 25u < k) ? (j + 25u) : k;
+                                for (uint32_t m = j + 1u; m < m_hi; m++) {
+                                    if (boxes[j].te <= boxes[m].tb + 64u && boxes[j].qe <= boxes[m].qb + 64u) {
+                                        int64_t g_t = (int64_t)boxes[m].tb - (int64_t)boxes[j].te;
+                                        int64_t g_q = (int64_t)boxes[m].qb - (int64_t)boxes[j].qe;
+                                        int64_t dd  = g_t - g_q;
+                                        if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
+                                            has_third = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!has_third) continue;
+
                             uint32_t ub = (boxes[i].te > 32u) ? ((boxes[i].te - 32u) >> 4) : 0u;
                             uint32_t ue = ((boxes[j].tb + 48u) >> 4);
                             if (ue > n16_t) ue = n16_t;
@@ -494,7 +540,7 @@ static alignel *run_engine_b_seedless_pass(
     merge_segments(b_st);
     sthresh b_gap_th;
     b_gap_th.t = 'S';
-    b_gap_th.s = 1550;
+    b_gap_th.s = 1900;
 
     fast_lastz_cli_reduce_to_points_mt(target, query, params->scoring, b_st);
     alignel *alignList_b = fast_lastz_cli_gapped_extend_mt(
@@ -510,7 +556,6 @@ static alignel *run_engine_b_seedless_pass(
 
     alignel *b_kept = NULL;
     alignel **b_tail = &b_kept;
-    const score main_gap_s = (params->gappedThreshold.t == 'S') ? params->gappedThreshold.s : params->hspThreshold.s;
 
     while (alignList_b != NULL) {
         alignel *cur = alignList_b;
@@ -523,8 +568,10 @@ static alignel *run_engine_b_seedless_pass(
         uint32_t qe = (uint32_t)cur->end2;
 
         if (is_covered_2d_50pct(cur_t_ivs, n_cur_ivs, tb, te, qb, qe) ||
-            seq_dinuc_entropy(target->v, tb, te) < 1.80 ||
-            seq_dinuc_entropy(query->v,  qb, qe) < 1.80) {
+            is_mostly_softmasked_50pct(target->v, tb, te) ||
+            is_mostly_softmasked_50pct(query->v,  qb, qe) ||
+            seq_dinuc_entropy(target->v, tb, te) < 1.85 ||
+            seq_dinuc_entropy(query->v,  qb, qe) < 1.85) {
             free_align_list(cur);
             continue;
         }
@@ -850,7 +897,9 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
         uint32_t te = (uint32_t)cur->end1;
         uint32_t qb = (cur->beg2 > 0u) ? (uint32_t)(cur->beg2 - 1u) : 0u;
         uint32_t qe = (uint32_t)cur->end2;
-        if (is_covered_2d_50pct(main_t_ivs, n_main_t_ivs, tb, te, qb, qe)) {
+        if (is_covered_2d_50pct(main_t_ivs, n_main_t_ivs, tb, te, qb, qe) ||
+            (g_hpc_ai_enabled != 2 && (is_mostly_softmasked_50pct(target->v, tb, te) ||
+                                       is_mostly_softmasked_50pct(query->v,  qb, qe)))) {
             free_align_list(cur);
             continue;
         }
