@@ -1,0 +1,273 @@
+{
+  "bit_exactness_and_determinism": {
+    "isa_checks_vs_numpy_int32": {
+      "avx512vnni": {
+        "compiled_isa": "AVX-512-VNNI",
+        "max_abs_q10_diff_vs_numpy": 0
+      },
+      "avx2": {
+        "compiled_isa": "AVX2",
+        "max_abs_q10_diff_vs_numpy": 0
+      },
+      "scalar": {
+        "compiled_isa": "Scalar",
+        "max_abs_q10_diff_vs_numpy": 0
+      }
+    },
+    "chr21_sha256_avx512_t32": "776da9af0ca56d61085e3061574efad565e47dac4ec51ce8ac71885e5017cebe",
+    "chr21_sha256_avx512_t1": "776da9af0ca56d61085e3061574efad565e47dac4ec51ce8ac71885e5017cebe",
+    "chr21_sha256_avx2_t32": "776da9af0ca56d61085e3061574efad565e47dac4ec51ce8ac71885e5017cebe",
+    "chr21_sha256_scalar_t32": "776da9af0ca56d61085e3061574efad565e47dac4ec51ce8ac71885e5017cebe",
+    "all_4_sha256_identical": true
+  },
+  "part1_birds10_blind_holdout_5chrs_standalone_lastz": {
+    "default_lastz_3000": {
+      "hom_wall_s": 5.696,
+      "decoy_wall_s": 3.259,
+      "hom_alignments": 16065,
+      "rescued_nr_alignments": 0,
+      "rescued_engine_b_nr2_alignments": 0,
+      "hom_aligned_target_bp": 26199892,
+      "cds_exons_total": 16481,
+      "cds_exons_ortholog_recalled": 12813,
+      "cds_recall_pct": 77.74,
+      "high_gc70_cds_total": 1091,
+      "high_gc70_cds_recalled": 446,
+      "high_gc70_cds_recall_pct": 40.88,
+      "all_stepping_stone_precision_pct": 88.636,
+      "rescued_nr_stepping_stone_precision_pct": null,
+      "cross_chr_decoy_fp_alignments": 783,
+      "cross_chr_decoy_fp_target_bp": 158256,
+      "delta_cds_exons_vs_default3000": 0,
+      "delta_high_gc70_exons_vs_default3000": 0,
+      "cross_chr_fp_reduction_vs_naive1800_pct": 99.192
+    },
+    "naive_lastz_1800": {
+      "hom_wall_s": 10.135,
+      "decoy_wall_s": 6.542,
+      "hom_alignments": 125861,
+      "rescued_nr_alignments": 0,
+      "rescued_engine_b_nr2_alignments": 0,
+      "hom_aligned_target_bp": 28343958,
+      "cds_exons_total": 16481,
+      "cds_exons_ortholog_recalled": 13050,
+      "cds_recall_pct": 79.18,
+      "high_gc70_cds_total": 1091,
+      "high_gc70_cds_recalled": 505,
+      "high_gc70_cds_recall_pct": 46.29,
+      "all_stepping_stone_precision_pct": 78.907,
+      "rescued_nr_stepping_stone_precision_pct": null,
+      "cross_chr_decoy_fp_alignments": 96898,
+      "cross_chr_decoy_fp_target_bp": 3832364,
+      "delta_cds_exons_vs_default3000": 237,
+      "delta_high_gc70_exons_vs_default3000": 59,
+      "cross_chr_fp_reduction_vs_naive1800_pct": 0.0
+    },
+    "classical_kimura_gc_chain": {
+      "hom_wall_s": 30.802,
+      "decoy_wall_s": 21.456,
+      "hom_alignments": 22217,
+      "rescued_nr_alignments": 6149,
+      "rescued_engine_b_nr2_alignments": 0,
+      "hom_aligned_target_bp": 26970327,
+      "cds_exons_total": 16481,
+      "cds_exons_ortholog_recalled": 12898,
+      "cds_recall_pct": 78.26,
+      "high_gc70_cds_total": 1091,
+      "high_gc70_cds_recalled": 463,
+      "high_gc70_cds_recall_pct": 42.44,
+      "all_stepping_stone_precision_pct": 88.236,
+      "rescued_nr_stepping_stone_precision_pct": 70.402,
+      "cross_chr_decoy_fp_alignments": 1915,
+      "cross_chr_decoy_fp_target_bp": 232106,
+      "delta_cds_exons_vs_default3000": 85,
+      "delta_high_gc70_exons_vs_default3000": 17,
+      "cross_chr_fp_reduction_vs_naive1800_pct": 98.024
+    },
+    "hpc_ai_engine_a_int8_gemm": {
+      "hom_wall_s": 29.506,
+      "decoy_wall_s": 22.21,
+      "hom_alignments": 19437,
+      "rescued_nr_alignments": 3369,
+      "rescued_engine_b_nr2_alignments": 0,
+      "hom_aligned_target_bp": 26918602,
+      "cds_exons_total": 16481,
+      "cds_exons_ortholog_recalled": 12893,
+      "cds_recall_pct": 78.23,
+      "high_gc70_cds_total": 1091,
+      "high_gc70_cds_recalled": 463,
+      "high_gc70_cds_recall_pct": 42.44,
+      "all_stepping_stone_precision_pct": 88.364,
+      "rescued_nr_stepping_stone_precision_pct": 75.222,
+      "cross_chr_decoy_fp_alignments": 1804,
+      "cross_chr_decoy_fp_target_bp": 241762,
+      "delta_cds_exons_vs_default3000": 80,
+      "delta_high_gc70_exons_vs_default3000": 17,
+      "cross_chr_fp_reduction_vs_naive1800_pct": 98.138
+    },
+    "hpc_ai_full_engine_a_plus_b": {
+      "hom_wall_s": 85.055,
+      "decoy_wall_s": 100.708,
+      "hom_alignments": 22856,
+      "rescued_nr_alignments": 6788,
+      "rescued_engine_b_nr2_alignments": 3419,
+      "hom_aligned_target_bp": 27476777,
+      "cds_exons_total": 16481,
+      "cds_exons_ortholog_recalled": 13006,
+      "cds_recall_pct": 78.92,
+      "high_gc70_cds_total": 1091,
+      "high_gc70_cds_recalled": 524,
+      "high_gc70_cds_recall_pct": 48.03,
+      "all_stepping_stone_precision_pct": 88.024,
+      "rescued_nr_stepping_stone_precision_pct": 69.381,
+      "cross_chr_decoy_fp_alignments": 2463,
+      "cross_chr_decoy_fp_target_bp": 322239,
+      "delta_cds_exons_vs_default3000": 193,
+      "delta_high_gc70_exons_vs_default3000": 78,
+      "cross_chr_fp_reduction_vs_naive1800_pct": 97.458
+    }
+  },
+  "part2_unseen_third_party_emu_x_hummingbird_5chrs_standalone_lastz": {
+    "orthologous_microchromosome_pairs": [
+      {
+        "droNov1_acc": "NC_088116.1",
+        "calAnn1_acc": "NC_044264.1",
+        "shared_single_copy_genes": 266
+      },
+      {
+        "droNov1_acc": "NC_088117.1",
+        "calAnn1_acc": "NC_044262.1",
+        "shared_single_copy_genes": 244
+      },
+      {
+        "droNov1_acc": "NC_088122.1",
+        "calAnn1_acc": "NC_044273.1",
+        "shared_single_copy_genes": 223
+      },
+      {
+        "droNov1_acc": "NC_088124.1",
+        "calAnn1_acc": "NC_044271.1",
+        "shared_single_copy_genes": 194
+      },
+      {
+        "droNov1_acc": "NC_088120.1",
+        "calAnn1_acc": "NC_044268.1",
+        "shared_single_copy_genes": 190
+      }
+    ],
+    "methods": {
+      "default_lastz_3000": {
+        "hom_wall_s": 22.644,
+        "decoy_wall_s": 8.017,
+        "hom_alignments": 11011,
+        "cds_exons_total": 16266,
+        "cds_exons_recalled": 14383,
+        "cds_recall_pct": 88.42,
+        "high_gc70_cds_total": 1805,
+        "high_gc70_cds_recalled": 1417,
+        "high_gc70_cds_recall_pct": 78.5,
+        "dual_refseq_named_rescued_alignments": 0,
+        "dual_refseq_exact_gene_precision_pct": null,
+        "dual_refseq_gene_or_family_precision_pct": null,
+        "unique_rescued_ortholog_genes": 0,
+        "cross_chr_decoy_fp_alignments": 554,
+        "cross_chr_decoy_fp_target_bp": 185902,
+        "delta_cds_exons_vs_default3000": 0,
+        "delta_high_gc70_exons_vs_default3000": 0,
+        "cross_chr_fp_reduction_vs_naive1800_pct": 98.698
+      },
+      "naive_lastz_1800": {
+        "hom_wall_s": 14.053,
+        "decoy_wall_s": 10.265,
+        "hom_alignments": 57937,
+        "cds_exons_total": 16266,
+        "cds_exons_recalled": 14614,
+        "cds_recall_pct": 89.84,
+        "high_gc70_cds_total": 1805,
+        "high_gc70_cds_recalled": 1478,
+        "high_gc70_cds_recall_pct": 81.88,
+        "dual_refseq_named_rescued_alignments": 5053,
+        "dual_refseq_exact_gene_precision_pct": 13.64,
+        "dual_refseq_gene_or_family_precision_pct": 13.73,
+        "unique_rescued_ortholog_genes": 348,
+        "cross_chr_decoy_fp_alignments": 42554,
+        "cross_chr_decoy_fp_target_bp": 2106044,
+        "delta_cds_exons_vs_default3000": 231,
+        "delta_high_gc70_exons_vs_default3000": 61,
+        "cross_chr_fp_reduction_vs_naive1800_pct": 0.0
+      },
+      "classical_kimura_gc_chain": {
+        "hom_wall_s": 20.113,
+        "decoy_wall_s": 13.226,
+        "hom_alignments": 14680,
+        "cds_exons_total": 16266,
+        "cds_exons_recalled": 14574,
+        "cds_recall_pct": 89.6,
+        "high_gc70_cds_total": 1805,
+        "high_gc70_cds_recalled": 1467,
+        "high_gc70_cds_recall_pct": 81.27,
+        "dual_refseq_named_rescued_alignments": 1420,
+        "dual_refseq_exact_gene_precision_pct": 51.41,
+        "dual_refseq_gene_or_family_precision_pct": 51.9,
+        "unique_rescued_ortholog_genes": 304,
+        "cross_chr_decoy_fp_alignments": 2146,
+        "cross_chr_decoy_fp_target_bp": 305607,
+        "delta_cds_exons_vs_default3000": 191,
+        "delta_high_gc70_exons_vs_default3000": 50,
+        "cross_chr_fp_reduction_vs_naive1800_pct": 94.957
+      },
+      "hpc_ai_engine_a_int8_gemm": {
+        "hom_wall_s": 20.222,
+        "decoy_wall_s": 14.285,
+        "hom_alignments": 15293,
+        "cds_exons_total": 16266,
+        "cds_exons_recalled": 14578,
+        "cds_recall_pct": 89.62,
+        "high_gc70_cds_total": 1805,
+        "high_gc70_cds_recalled": 1466,
+        "high_gc70_cds_recall_pct": 81.22,
+        "dual_refseq_named_rescued_alignments": 1475,
+        "dual_refseq_exact_gene_precision_pct": 39.73,
+        "dual_refseq_gene_or_family_precision_pct": 41.36,
+        "unique_rescued_ortholog_genes": 325,
+        "cross_chr_decoy_fp_alignments": 4212,
+        "cross_chr_decoy_fp_target_bp": 480866,
+        "delta_cds_exons_vs_default3000": 195,
+        "delta_high_gc70_exons_vs_default3000": 49,
+        "cross_chr_fp_reduction_vs_naive1800_pct": 90.102
+      },
+      "hpc_ai_full_engine_a_plus_b": {
+        "hom_wall_s": 81.475,
+        "decoy_wall_s": 64.845,
+        "hom_alignments": 21296,
+        "cds_exons_total": 16266,
+        "cds_exons_recalled": 14769,
+        "cds_recall_pct": 90.8,
+        "high_gc70_cds_total": 1805,
+        "high_gc70_cds_recalled": 1546,
+        "high_gc70_cds_recall_pct": 85.65,
+        "dual_refseq_named_rescued_alignments": 3230,
+        "dual_refseq_exact_gene_precision_pct": 46.1,
+        "dual_refseq_gene_or_family_precision_pct": 47.43,
+        "unique_rescued_ortholog_genes": 444,
+        "cross_chr_decoy_fp_alignments": 7885,
+        "cross_chr_decoy_fp_target_bp": 850256,
+        "delta_cds_exons_vs_default3000": 386,
+        "delta_high_gc70_exons_vs_default3000": 129,
+        "cross_chr_fp_reduction_vs_naive1800_pct": 81.471
+      }
+    }
+  },
+  "part3_engine_b_blind_holdout_zero_seed_evaluation": {
+    "corridor_thresh": 10520,
+    "n_holdout_pos": 6258,
+    "n_holdout_zero_seed": 6258,
+    "n_holdout_zero_seed_cds": 399,
+    "n_holdout_gc_matched_hard_neg": 6258,
+    "holdout_zero_seed_recall_pct": 27.55,
+    "holdout_zero_seed_cds_recall_pct": 59.65,
+    "holdout_high_gc70_recall_pct": 28.83,
+    "holdout_all_pos_recall_pct": 27.55,
+    "holdout_gc_matched_decoy_rejection_pct": 99.8082
+  }
+}

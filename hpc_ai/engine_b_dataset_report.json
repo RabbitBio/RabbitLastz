@@ -1,0 +1,26 @@
+{
+  "HOLDOUT": {
+    "n_pos_pairs": 8499,
+    "n_zero_seed_pos": 5239,
+    "n_zero_seed_cds_pos": 326,
+    "n_high_gc70_pos": 176,
+    "n_gc_matched_hard_neg_pairs": 8499,
+    "wall_s": 12.78
+  },
+  "VAL": {
+    "n_pos_pairs": 10229,
+    "n_zero_seed_pos": 6328,
+    "n_zero_seed_cds_pos": 420,
+    "n_high_gc70_pos": 228,
+    "n_gc_matched_hard_neg_pairs": 10229,
+    "wall_s": 17.24
+  },
+  "TRAIN": {
+    "n_pos_pairs": 49568,
+    "n_zero_seed_pos": 32157,
+    "n_zero_seed_cds_pos": 6171,
+    "n_high_gc70_pos": 961,
+    "n_gc_matched_hard_neg_pairs": 49568,
+    "wall_s": 280.39
+  }
+}

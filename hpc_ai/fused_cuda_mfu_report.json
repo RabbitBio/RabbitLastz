@@ -1,0 +1,19 @@
+{
+  "gpu_name": "NVIDIA RTX A6000",
+  "sm_count": 84,
+  "active_ctas_per_sm": 2,
+  "reported_max_boost_ghz": 1.800,
+  "bit_exact_512x512_max_diff": 0,
+  "cactus_1mbp_tokens_m": 63488,
+  "cactus_1mbp_tokens_n": 63488,
+  "unfused_pytorch_int_mm_ms": 22.575,
+  "unfused_pytorch_int_mm_tops": 44.25,
+  "fused_in_register_mma_ms": 4.923,
+  "speedup_over_unfused_int_mm": 4.59,
+  "dram_matrix_writeback_saved_gb": 16.12,
+  "sustained_int8_tensor_core_tops": 209.61,
+  "peak_max_boost_tops": 309.66,
+  "mfu_vs_max_boost_pct": 67.69,
+  "peak_sustained_1550mhz_tops": 266.65,
+  "mfu_vs_sustained_1550mhz_pct": 78.61
+}

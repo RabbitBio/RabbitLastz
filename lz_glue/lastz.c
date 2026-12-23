@@ -162,6 +162,7 @@ char* programRevisionDate    = REVISION_DATE;
 #define  lastz_owner			// (make this owner of program-wide globals)
 #include "lastz.h"				// lastz program-wide stuff
 #include "../fast_cli_bridge.h"
+#include "../hpc_ai/twilight_lastz_bridge.h"
 
 #define helpout stdout			// stream to write help messages to
 
@@ -2208,7 +2209,8 @@ batch_next_query_file:
 		 && (dbgShowHspCountsMin == (u32)-1)
 		 && (!dbgSortAnchorsByDiag)
 		 && (!dbgDumpQuerySequence2)
-		 && (currParams->verbosity == 0))
+		 && (currParams->verbosity == 0)
+		 && (!twilight_hpc_ai_is_enabled ()))
 			{
 			if (run_parallel_both_strands (target, targetRev, targPositions, query,
 			                               coverageLimit, hitProc, voidHitProcInfo,
@@ -3639,6 +3641,12 @@ void set_up_hit_processor
 		hpInfo->hspZeroThreshold = (params->hspThreshold.t !='S')? 0
 		                         : (params->hspThreshold.s >  0 )? params->hspThreshold.s
 		                                                         : 0;
+		if (twilight_hpc_ai_should_lower_hsp (params))
+			{
+			hpInfo->hspThreshold.s = twilight_hpc_ai_get_hsp_floor ();
+			if (hpInfo->hspZeroThreshold > hpInfo->hspThreshold.s)
+				hpInfo->hspZeroThreshold = hpInfo->hspThreshold.s;
+			}
 		hpInfo->anchors          = &anchors;
 		hpInfo->entropicHsp      = params->entropicHsp;
 		hpInfo->reportEntropy    = params->reportEntropy;
@@ -4201,7 +4209,8 @@ void finish_one_strand
 		}
 
 	if ((anchors != NULL)				// merging may be necessary because
-	 && (currParams->mergeAnchors))		// .. the diag hash technique used in
+	 && (currParams->mergeAnchors)		// .. the diag hash technique used in
+	 && (!twilight_hpc_ai_is_active_for_gapped (currParams)))
 		{								// .. the seed search may result in
 		merge_segments (anchors);		// .. duplicate or overlapping HSPs
 		//fprintf (stderr, "segments for %s %c\n",
@@ -4248,7 +4257,8 @@ void finish_one_strand
 
 	// reduce the set of HSPs to the best syntenic subset
 
-	if ((anchors != NULL) && (currParams->chain))
+	if ((anchors != NULL) && (currParams->chain)
+	 && (!twilight_hpc_ai_is_active_for_gapped (currParams)))
 		{
 		u32 originalNumAnchors = anchors->len;
 
@@ -4305,37 +4315,54 @@ void finish_one_strand
 		if (queryRev == NULL)
 			queryRev =  (u8*) copy_reverse_of_string ((char*) query->v,  query->len);
 
-		fast_lastz_cli_reduce_to_points_mt (target, query, currParams->scoring, anchors);
-		if ((anchors != NULL) && (dbgShowAnchors))
-			write_segments (stderr, anchors, target, query, false, dbgShowAnchorsHowOften);
-
-		gappedThreshold = currParams->gappedThreshold;
-		if ((gappedThreshold.t != 'S') && (hspsAreAdaptive))
+		if (twilight_hpc_ai_is_active_for_gapped (currParams))
 			{
-			gappedThreshold.t = 'S';
-			gappedThreshold.s = lowAnchorScore;
-			//fprintf (stderr, "gapped threshold <- " scoreFmtSimple "\n", lowAnchorScore);
+			maxPairedBases = 0;
+			if (currParams->maxPairedBases > 0)
+				maxPairedBases = currParams->maxPairedBases;
+			else if (currParams->maxPairedDepth > 0.0)
+				maxPairedBases = (u64) ceil (currParams->maxPairedDepth * query->len);
+
+			alignList = twilight_hpc_ai_gapped_extend_strand
+			              (target, targetRev, query, queryRev,
+			               anchors, currParams, traceback,
+			               chainScale, chain_connect_penalty,
+			               maxPairedBases);
 			}
+		else
+			{
+			fast_lastz_cli_reduce_to_points_mt (target, query, currParams->scoring, anchors);
+			if ((anchors != NULL) && (dbgShowAnchors))
+				write_segments (stderr, anchors, target, query, false, dbgShowAnchorsHowOften);
 
-		maxPairedBases = 0;
-		if (currParams->maxPairedBases > 0)
-			maxPairedBases = currParams->maxPairedBases;
-		else if (currParams->maxPairedDepth > 0.0)
-			maxPairedBases = (u64) ceil (currParams->maxPairedDepth * query->len);
+			gappedThreshold = currParams->gappedThreshold;
+			if ((gappedThreshold.t != 'S') && (hspsAreAdaptive))
+				{
+				gappedThreshold.t = 'S';
+				gappedThreshold.s = lowAnchorScore;
+				//fprintf (stderr, "gapped threshold <- " scoreFmtSimple "\n", lowAnchorScore);
+				}
 
-		alignList = fast_lastz_cli_gapped_extend_mt
-		                          (target, targetRev, query, queryRev,
-		                           currParams->inhibitTrivial,
-		                           currParams->scoring,
-		                           anchors, traceback,
-		                           currParams->tracebackMem,
-		                           currParams->gappedAllBounds,
-		                           currParams->yDrop,
-		                           (currParams->yDropUntrimmed == false),
-		                           gappedThreshold,
-		                           maxPairedBases,
-		                           currParams->overlyPairedWarn,
-		                           currParams->overlyPairedKeep);
+			maxPairedBases = 0;
+			if (currParams->maxPairedBases > 0)
+				maxPairedBases = currParams->maxPairedBases;
+			else if (currParams->maxPairedDepth > 0.0)
+				maxPairedBases = (u64) ceil (currParams->maxPairedDepth * query->len);
+
+			alignList = fast_lastz_cli_gapped_extend_mt
+			                          (target, targetRev, query, queryRev,
+			                           currParams->inhibitTrivial,
+			                           currParams->scoring,
+			                           anchors, traceback,
+			                           currParams->tracebackMem,
+			                           currParams->gappedAllBounds,
+			                           currParams->yDrop,
+			                           (currParams->yDropUntrimmed == false),
+			                           gappedThreshold,
+			                           maxPairedBases,
+			                           currParams->overlyPairedWarn,
+			                           currParams->overlyPairedKeep);
+			}
 		snoopAlignList_1;
 		dbg_timing_add (debugClockGappedExtend);
 		}
@@ -5247,6 +5274,7 @@ static alignel* mirror_alignments
 			b->s    = a->s;
 			b->seq1 = a->seq1;
 			b->seq2 = a->seq2;
+			b->hspId = a->hspId;
 			b->next = NULL;
 
 			b->script = edit_script_copy (a->script);
@@ -5356,6 +5384,7 @@ static alignel* mirror_alignments
 			b->s    = a->s;
 			b->seq1 = a->seq1;
 			b->seq2 = a->seq2;
+			b->hspId = a->hspId;
 			b->next = NULL;
 
 			b->script = edit_script_copy (a->script);
@@ -5438,6 +5467,8 @@ static void usage (void)
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
+	fprintf (helpout, "  --hpc-ai-rescue        pre-gapped INT8 GEMM distant-homology twilight HSP rescue (-N)\n");
+	fprintf (helpout, "  --hpc-ai-full          two-engine converged rescue (Engine A twilight + Engine B 0-seed GEMM)\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -5558,6 +5589,8 @@ static void all_options (void)
 	         defaultParams.step);
 	fprintf (helpout, "  --threads=<count>      number of CPU threads (-t <count>, default is 1)\n");
 	fprintf (helpout, "  --red-mask[=vanilla]   in-memory Red repeat soft-masking for raw assemblies\n");
+	fprintf (helpout, "  --hpc-ai-rescue        pre-gapped INT8 GEMM distant-homology twilight HSP rescue (-N)\n");
+	fprintf (helpout, "  --hpc-ai-full          two-engine converged rescue (Engine A twilight + Engine B 0-seed GEMM)\n");
 
 	fprintf (helpout, "  --strand=both          search both strands\n");
 	fprintf (helpout, "  --strand=plus          search + strand only (matching strand of query spec)\n");
@@ -6747,6 +6780,66 @@ static void parse_options_loop
 		if (strcmp (arg, "--nored-mask") == 0)
 			{
 			fast_lastz_cli_set_red_mask (0);
+			goto next_arg_erase;
+			}
+
+		// --hpc-ai-rescue / -N / --hpc-ai-min-prob=<float> / --hpc-ai-hspthresh=<score> / --hpc-ai-calibrate-score
+
+		if ((strcmp (arg, "--hpc-ai-rescue") == 0)
+		 || (strcmp (arg, "--neural-rescue") == 0)
+		 || (strcmp (arg, "-N") == 0))
+			{
+			twilight_hpc_ai_set_enabled (1, 0.0);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--hpc-ai-classical-baseline") == 0)
+			{
+			twilight_hpc_ai_set_enabled (2, 0.0);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--hpc-ai-full") == 0)
+			{
+			twilight_hpc_ai_set_enabled (3, 0.0);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--hpc-ai-seedless-only") == 0)
+			{
+			twilight_hpc_ai_set_enabled (4, 0.0);
+			goto next_arg_erase;
+			}
+
+		if ((strcmp (arg, "--nohpc-ai-rescue") == 0)
+		 || (strcmp (arg, "--noneural-rescue") == 0))
+			{
+			twilight_hpc_ai_set_enabled (0, 0.0);
+			goto next_arg_erase;
+			}
+
+		if ((strcmp_prefix (arg, "--hpc-ai-min-prob=") == 0)
+		 || (strcmp_prefix (arg, "--neural-min-prob=") == 0))
+			{
+			double mp = atof (argStr);
+			if ((mp <= 0.0) || (mp >= 1.0))
+				suicidef ("--hpc-ai-min-prob must be in (0, 1)");
+			twilight_hpc_ai_set_enabled (1, mp);
+			goto next_arg_erase;
+			}
+
+		if (strcmp_prefix (arg, "--hpc-ai-hspthresh=") == 0)
+			{
+			tempScore = string_to_score (argStr);
+			if (tempScore < 1000)
+				suicidef ("--hpc-ai-hspthresh must be >= 1000");
+			twilight_hpc_ai_set_hsp_floor (tempScore);
+			goto next_arg_erase;
+			}
+
+		if (strcmp (arg, "--hpc-ai-calibrate-score") == 0)
+			{
+			twilight_hpc_ai_set_calibrate_score (1);
 			goto next_arg_erase;
 			}
 

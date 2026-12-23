@@ -1,0 +1,29 @@
+{
+  "HOLDOUT": {
+    "n_total": 1419145,
+    "n_pos": 72480,
+    "n_neg_cross_chr": 748928,
+    "n_neg_same_chr_ectopic": 597737,
+    "n_pos_cds": 1622,
+    "n_pos_high_gc70": 166,
+    "wall_s": 221.45
+  },
+  "VAL": {
+    "n_total": 2905002,
+    "n_pos": 93812,
+    "n_neg_cross_chr": 1920187,
+    "n_neg_same_chr_ectopic": 891003,
+    "n_pos_cds": 1892,
+    "n_pos_high_gc70": 179,
+    "wall_s": 351.86
+  },
+  "TRAIN": {
+    "n_total": 12440230,
+    "n_pos": 1799406,
+    "n_neg_cross_chr": 5969609,
+    "n_neg_same_chr_ectopic": 4671215,
+    "n_pos_cds": 11594,
+    "n_pos_high_gc70": 815,
+    "wall_s": 1849.89
+  }
+}

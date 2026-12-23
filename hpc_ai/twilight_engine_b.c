@@ -1,0 +1,480 @@
+#include "twilight_engine_b.h"
+#include "twilight_weights_b.h"
+
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__AVX512VNNI__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+#if defined(__ARM_FEATURE_SME)
+#include <arm_sme.h>
+#endif
+
+static inline int32_t twi_b_clamp_u7(int32_t v) {
+    return (v < 0) ? 0 : ((v > 127) ? 127 : v);
+}
+
+static inline int32_t twi_b_max3(int32_t a, int32_t b, int32_t c) {
+    int32_t m = (a > b) ? a : b;
+    return (m > c) ? m : c;
+}
+
+int32_t twilight_engine_b_default_corridor_thresh(void) {
+    return (int32_t)TWI_B_CORRIDOR_THRESH;
+}
+
+// ============================================================================
+// Packed VNNI-4 / SME-4 weights for CodonMotifEncoder-INT8 (82 KB total -> L1/L2 resident)
+// ============================================================================
+#if defined(__ARM_FEATURE_SME) || defined(__AVX512VNNI__)
+
+static int8_t g_pkb_stem[4][48][64] __attribute__((aligned(64))); // N=64 (4x16), K=192 (48x4)
+static int8_t g_pkb_blk0[4][48][64] __attribute__((aligned(64)));
+static int8_t g_pkb_blk1[4][48][64] __attribute__((aligned(64)));
+static int8_t g_pkb_blk2[4][48][64] __attribute__((aligned(64)));
+static int8_t g_pkb_proj[8][64][64] __attribute__((aligned(64))); // N=128 (8x16), K=256 (64x4)
+
+static pthread_once_t g_twi_b_once = PTHREAD_ONCE_INIT;
+
+static void pack_b_vnni16(const int8_t *src_nk, int N16_blks, int K, int8_t (*dst)[64]) {
+    const int k4 = K >> 2;
+    for (int nb = 0; nb < N16_blks; nb++) {
+        for (int g = 0; g < k4; g++) {
+            int8_t *blk = dst[nb * k4 + g];
+            for (int j = 0; j < 16; j++) {
+                const int8_t *wrow = src_nk + (nb * 16 + j) * K + 4 * g;
+                blk[4 * j + 0] = wrow[0];
+                blk[4 * j + 1] = wrow[1];
+                blk[4 * j + 2] = wrow[2];
+                blk[4 * j + 3] = wrow[3];
+            }
+        }
+    }
+}
+
+static void twi_b_init_packed(void) {
+    pack_b_vnni16(g_twi_b_stem_w, 4, 192, &g_pkb_stem[0][0]);
+    pack_b_vnni16(g_twi_b_blk0_w, 4, 192, &g_pkb_blk0[0][0]);
+    pack_b_vnni16(g_twi_b_blk1_w, 4, 192, &g_pkb_blk1[0][0]);
+    pack_b_vnni16(g_twi_b_blk2_w, 4, 192, &g_pkb_blk2[0][0]);
+    pack_b_vnni16(g_twi_b_proj_w, 8, 256, &g_pkb_proj[0][0]);
+}
+
+#endif
+
+#if defined(__AVX512VNNI__)
+
+static void gemm_b_vnni(
+    const uint8_t * restrict x_mk,
+    int M,
+    int K,
+    int N16_blks, // 4 (N=64) or 8 (N=128)
+    const int8_t (* restrict w_pk)[64],
+    const int32_t * restrict bias,
+    int shift,
+    uint8_t * restrict y_mn
+) {
+    const int N  = N16_blks * 16;
+    const int k4 = K >> 2;
+    const __m512i rnd  = _mm512_set1_epi32(1 << (shift - 1));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i hi   = _mm512_set1_epi32(127);
+
+    for (int nb0 = 0; nb0 < N16_blks; nb0 += 4) {
+        const int8_t (*w0)[64] = w_pk + (nb0 + 0) * k4;
+        const int8_t (*w1)[64] = w_pk + (nb0 + 1) * k4;
+        const int8_t (*w2)[64] = w_pk + (nb0 + 2) * k4;
+        const int8_t (*w3)[64] = w_pk + (nb0 + 3) * k4;
+
+        const __m512i b0 = _mm512_loadu_si512((const __m512i *)(bias + (nb0 + 0) * 16));
+        const __m512i b1 = _mm512_loadu_si512((const __m512i *)(bias + (nb0 + 1) * 16));
+        const __m512i b2 = _mm512_loadu_si512((const __m512i *)(bias + (nb0 + 2) * 16));
+        const __m512i b3 = _mm512_loadu_si512((const __m512i *)(bias + (nb0 + 3) * 16));
+
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            __m512i r0c0 = b0, r0c1 = b1, r0c2 = b2, r0c3 = b3;
+            __m512i r1c0 = b0, r1c1 = b1, r1c2 = b2, r1c3 = b3;
+            __m512i r2c0 = b0, r2c1 = b1, r2c2 = b2, r2c3 = b3;
+            __m512i r3c0 = b0, r3c1 = b1, r3c2 = b2, r3c3 = b3;
+
+            const uint8_t *p0 = x_mk + (size_t)(m + 0) * K;
+            const uint8_t *p1 = x_mk + (size_t)(m + 1) * K;
+            const uint8_t *p2 = x_mk + (size_t)(m + 2) * K;
+            const uint8_t *p3 = x_mk + (size_t)(m + 3) * K;
+
+            for (int g = 0; g < k4; g++) {
+                int32_t u0, u1, u2, u3;
+                memcpy(&u0, p0 + 4 * g, 4);
+                memcpy(&u1, p1 + 4 * g, 4);
+                memcpy(&u2, p2 + 4 * g, 4);
+                memcpy(&u3, p3 + 4 * g, 4);
+                const __m512i a0 = _mm512_set1_epi32(u0);
+                const __m512i a1 = _mm512_set1_epi32(u1);
+                const __m512i a2 = _mm512_set1_epi32(u2);
+                const __m512i a3 = _mm512_set1_epi32(u3);
+
+                const __m512i wv0 = _mm512_load_si512((const __m512i *)w0[g]);
+                const __m512i wv1 = _mm512_load_si512((const __m512i *)w1[g]);
+                const __m512i wv2 = _mm512_load_si512((const __m512i *)w2[g]);
+                const __m512i wv3 = _mm512_load_si512((const __m512i *)w3[g]);
+
+                r0c0 = _mm512_dpbusd_epi32(r0c0, a0, wv0);
+                r0c1 = _mm512_dpbusd_epi32(r0c1, a0, wv1);
+                r0c2 = _mm512_dpbusd_epi32(r0c2, a0, wv2);
+                r0c3 = _mm512_dpbusd_epi32(r0c3, a0, wv3);
+
+                r1c0 = _mm512_dpbusd_epi32(r1c0, a1, wv0);
+                r1c1 = _mm512_dpbusd_epi32(r1c1, a1, wv1);
+                r1c2 = _mm512_dpbusd_epi32(r1c2, a1, wv2);
+                r1c3 = _mm512_dpbusd_epi32(r1c3, a1, wv3);
+
+                r2c0 = _mm512_dpbusd_epi32(r2c0, a2, wv0);
+                r2c1 = _mm512_dpbusd_epi32(r2c1, a2, wv1);
+                r2c2 = _mm512_dpbusd_epi32(r2c2, a2, wv2);
+                r2c3 = _mm512_dpbusd_epi32(r2c3, a2, wv3);
+
+                r3c0 = _mm512_dpbusd_epi32(r3c0, a3, wv0);
+                r3c1 = _mm512_dpbusd_epi32(r3c1, a3, wv1);
+                r3c2 = _mm512_dpbusd_epi32(r3c2, a3, wv2);
+                r3c3 = _mm512_dpbusd_epi32(r3c3, a3, wv3);
+            }
+
+            #define STORE_ROW_64(rc0, rc1, rc2, rc3, row_idx) do { \
+                uint8_t *d64 = y_mn + (size_t)(row_idx) * N + nb0 * 16; \
+                _mm_storeu_si128((__m128i *)(d64 +  0), _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32(_mm512_add_epi32(rc0, rnd), shift), zero), hi))); \
+                _mm_storeu_si128((__m128i *)(d64 + 16), _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32(_mm512_add_epi32(rc1, rnd), shift), zero), hi))); \
+                _mm_storeu_si128((__m128i *)(d64 + 32), _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32(_mm512_add_epi32(rc2, rnd), shift), zero), hi))); \
+                _mm_storeu_si128((__m128i *)(d64 + 48), _mm512_cvtepi32_epi8(_mm512_min_epi32(_mm512_max_epi32(_mm512_srai_epi32(_mm512_add_epi32(rc3, rnd), shift), zero), hi))); \
+            } while (0)
+
+            STORE_ROW_64(r0c0, r0c1, r0c2, r0c3, m + 0);
+            STORE_ROW_64(r1c0, r1c1, r1c2, r1c3, m + 1);
+            STORE_ROW_64(r2c0, r2c1, r2c2, r2c3, m + 2);
+            STORE_ROW_64(r3c0, r3c1, r3c2, r3c3, m + 3);
+        }
+        for (; m < M; m++) {
+            __m512i c0 = b0, c1 = b1, c2 = b2, c3 = b3;
+            const uint8_t *p = x_mk + (size_t)m * K;
+            for (int g = 0; g < k4; g++) {
+                int32_t u;
+                memcpy(&u, p + 4 * g, 4);
+                const __m512i a = _mm512_set1_epi32(u);
+                c0 = _mm512_dpbusd_epi32(c0, a, _mm512_load_si512((const __m512i *)w0[g]));
+                c1 = _mm512_dpbusd_epi32(c1, a, _mm512_load_si512((const __m512i *)w1[g]));
+                c2 = _mm512_dpbusd_epi32(c2, a, _mm512_load_si512((const __m512i *)w2[g]));
+                c3 = _mm512_dpbusd_epi32(c3, a, _mm512_load_si512((const __m512i *)w3[g]));
+            }
+            STORE_ROW_64(c0, c1, c2, c3, m);
+        }
+        #undef STORE_ROW_64
+    }
+}
+
+#endif // __AVX512VNNI__
+
+static void __attribute__((unused)) gemm_b_scalar(
+    const uint8_t * restrict x_mk,
+    int M,
+    int K,
+    int N,
+    const int8_t  * restrict w_nk,
+    const int32_t * restrict bias,
+    int shift,
+    uint8_t * restrict y_mn
+) {
+    const int32_t rnd = 1 << (shift - 1);
+    for (int m = 0; m < M; m++) {
+        const uint8_t *xr = x_mk + (size_t)m * K;
+        uint8_t *yr = y_mn + (size_t)m * N;
+        for (int n = 0; n < N; n++) {
+            const int8_t *wr = w_nk + (size_t)n * K;
+            int32_t acc = bias[n];
+            for (int k = 0; k < K; k++) {
+                acc += (int32_t)xr[k] * (int32_t)wr[k];
+            }
+            yr[n] = (uint8_t)twi_b_clamp_u7((acc + rnd) >> shift);
+        }
+    }
+}
+
+static void build_b_im2col_k3(const uint8_t *src, int L, int C, int d, uint8_t *dst) {
+    const size_t cb = (size_t)C;
+    const size_t rb = (size_t)(3 * C);
+    for (int i = 0; i < L; i++) {
+        uint8_t *row = dst + (size_t)i * rb;
+        if (i >= d) memcpy(row, src + (size_t)(i - d) * cb, cb);
+        else        memset(row, 0, cb);
+        memcpy(row + cb, src + (size_t)i * cb, cb);
+        if (i + d < L) memcpy(row + 2 * cb, src + (size_t)(i + d) * cb, cb);
+        else           memset(row + 2 * cb, 0, cb);
+    }
+}
+
+static uint32_t encode_raw_u8(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint8_t       *out_e_u8,
+    uint8_t       *out_rep16
+) {
+    const uint32_t n16 = seq_len >> 4;
+    if (n16 == 0u) return 0u;
+    const uint32_t n4  = n16 << 2;
+
+#if defined(__ARM_FEATURE_SME) || defined(__AVX512VNNI__)
+    pthread_once(&g_twi_b_once, twi_b_init_packed);
+#endif
+
+    uint8_t *x4 = (uint8_t *)malloc((size_t)n4 * 64);
+    uint8_t *h  = (uint8_t *)malloc((size_t)n4 * 64);
+    uint8_t *z  = (uint8_t *)malloc((size_t)n4 * 192);
+    uint8_t *dl = (uint8_t *)malloc((size_t)n4 * 64);
+    if (!x4 || !h || !z || !dl) {
+        free(x4); free(h); free(z); free(dl);
+        return 0u;
+    }
+
+    twilight_extract_seq4_u8(seq, seq_len, x4, out_rep16);
+
+    // Process in L2-friendly chunks of 2048 4-bp steps (= 512 16-bp tokens = 8,192 bp) with halo
+    // Wait: full sequence `im2col` on `n4` ensures 100% exact boundary parity across arbitrary lengths!
+    build_b_im2col_k3(x4, (int)n4, 64, 1, z);
+#if defined(__AVX512VNNI__)
+    gemm_b_vnni(z, (int)n4, 192, 4, &g_pkb_stem[0][0], g_twi_b_stem_b, 9, h);
+    const int dils[3] = { 1, 2, 4 };
+    const int8_t (*bpks[3])[64] = { &g_pkb_blk0[0][0], &g_pkb_blk1[0][0], &g_pkb_blk2[0][0] };
+    const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
+    for (int bi = 0; bi < 3; bi++) {
+        build_b_im2col_k3(h, (int)n4, 64, dils[bi], z);
+        gemm_b_vnni(z, (int)n4, 192, 4, bpks[bi], bbs[bi], 9, dl);
+        for (size_t i = 0; i < (size_t)n4 * 64; i++) {
+            h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
+        }
+    }
+    gemm_b_vnni(h, (int)n16, 256, 8, &g_pkb_proj[0][0], g_twi_b_proj_b, 9, out_e_u8);
+#else
+    gemm_b_scalar(z, (int)n4, 192, 64, g_twi_b_stem_w, g_twi_b_stem_b, 9, h);
+    const int dils[3] = { 1, 2, 4 };
+    const int8_t  *bws[3] = { g_twi_b_blk0_w, g_twi_b_blk1_w, g_twi_b_blk2_w };
+    const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
+    for (int bi = 0; bi < 3; bi++) {
+        build_b_im2col_k3(h, (int)n4, 64, dils[bi], z);
+        gemm_b_scalar(z, (int)n4, 192, 64, bws[bi], bbs[bi], 9, dl);
+        for (size_t i = 0; i < (size_t)n4 * 64; i++) {
+            h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
+        }
+    }
+    gemm_b_scalar(h, (int)n16, 256, 128, g_twi_b_proj_w, g_twi_b_proj_b, 9, out_e_u8);
+#endif
+
+    free(x4); free(h); free(z); free(dl);
+    return n16;
+}
+
+uint32_t twilight_engine_b_encode_target(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint8_t       *out_et_u8,
+    int32_t       *out_bt_s32
+) {
+    const uint32_t n16 = seq_len >> 4;
+    if (n16 == 0u) return 0u;
+    uint8_t *rep = (uint8_t *)malloc(n16);
+    if (!rep) return 0u;
+    encode_raw_u8(seq, seq_len, out_et_u8, rep);
+    for (uint32_t u = 0u; u < n16; u++) {
+        const uint8_t *er = out_et_u8 + (size_t)u * 128;
+        int32_t sq = 0;
+        for (int c = 0; c < 128; c++) {
+            int32_t d = (int32_t)er[c] - 64;
+            sq += d * d;
+        }
+        out_bt_s32[u] = ((TWI_B_GAMMA_Q6 * sq) >> 6) + TWI_B_REP_PEN_SCALE * (int32_t)rep[u];
+    }
+    free(rep);
+    return n16;
+}
+
+uint32_t twilight_engine_b_encode_query(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    int8_t        *out_cq_s8,
+    int32_t       *out_bq_s32
+) {
+    const uint32_t n16 = seq_len >> 4;
+    if (n16 == 0u) return 0u;
+    uint8_t *eq_u8 = (uint8_t *)malloc((size_t)n16 * 128);
+    uint8_t *rep   = (uint8_t *)malloc(n16);
+    if (!eq_u8 || !rep) {
+        free(eq_u8); free(rep);
+        return 0u;
+    }
+    encode_raw_u8(seq, seq_len, eq_u8, rep);
+    for (uint32_t v = 0u; v < n16; v++) {
+        const uint8_t *er = eq_u8 + (size_t)v * 128;
+        int8_t *cr = out_cq_s8 + (size_t)v * 128;
+        int32_t sum_c = 0, sq = 0;
+        for (int c = 0; c < 128; c++) {
+            int32_t d = (int32_t)er[c] - 64;
+            cr[c] = (int8_t)d;
+            sum_c += d;
+            sq += d * d;
+        }
+        out_bq_s32[v] = 64 * sum_c + ((TWI_B_GAMMA_Q6 * sq) >> 6) + TWI_B_REP_PEN_SCALE * (int32_t)rep[v];
+    }
+    free(eq_u8);
+    free(rep);
+    return n16;
+}
+
+static inline int32_t dot128_u8_s8(const uint8_t * restrict a_u8, const int8_t * restrict b_s8) {
+#if defined(__AVX512VNNI__)
+    __m512i acc = _mm512_setzero_si512();
+    acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512((const __m512i *)(a_u8 +  0)), _mm512_loadu_si512((const __m512i *)(b_s8 +  0)));
+    acc = _mm512_dpbusd_epi32(acc, _mm512_loadu_si512((const __m512i *)(a_u8 + 64)), _mm512_loadu_si512((const __m512i *)(b_s8 + 64)));
+    return _mm512_reduce_add_epi32(acc);
+#elif defined(__AVX2__)
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256i acc = _mm256_setzero_si256();
+    for (int off = 0; off < 128; off += 32) {
+        __m256i p16 = _mm256_maddubs_epi16(
+            _mm256_loadu_si256((const __m256i *)(a_u8 + off)),
+            _mm256_loadu_si256((const __m256i *)(b_s8 + off))
+        );
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p16, ones));
+    }
+    __m128i lo = _mm256_castsi256_si128(acc);
+    __m128i hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s4 = _mm_add_epi32(lo, hi);
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s4);
+#else
+    int32_t acc = 0;
+    for (int c = 0; c < 128; c++) acc += (int32_t)a_u8[c] * (int32_t)b_s8[c];
+    return acc;
+#endif
+}
+
+static int cmp_corridor_desc(const void *pa, const void *pb) {
+    const TwiSeedlessCorridor *a = (const TwiSeedlessCorridor *)pa;
+    const TwiSeedlessCorridor *b = (const TwiSeedlessCorridor *)pb;
+    if (a->corridor_score != b->corridor_score) return (a->corridor_score > b->corridor_score) ? -1 : 1;
+    if (a->tb != b->tb) return (a->tb < b->tb) ? -1 : 1;
+    return (a->qb < b->qb) ? -1 : ((a->qb > b->qb) ? 1 : 0);
+}
+
+uint32_t twilight_engine_b_tiled_gemm_corridors(
+    const uint8_t       *et_u8,
+    const int32_t       *bt_s32,
+    uint32_t             u_beg,
+    uint32_t             u_cnt,
+    const int8_t        *cq_s8,
+    const int32_t       *bq_s32,
+    uint32_t             v_beg,
+    uint32_t             v_cnt,
+    int32_t              corridor_thresh,
+    TwiSeedlessCorridor *out_corridors,
+    uint32_t             max_out
+) {
+    if (u_cnt < 6u || v_cnt < 8u || max_out == 0u) return 0u;
+
+    // L2-resident 512 x 512 tile with 6-token halo (`518 x 518 x 4B = 1.07 MB` -> fits in L2 cache!)
+    const uint32_t TILE = 512u;
+    const uint32_t HALO = 7u;
+    const uint32_t STRIDE = TILE + HALO;
+    int32_t *M_tile = (int32_t *)malloc((size_t)STRIDE * STRIDE * sizeof(int32_t));
+    if (!M_tile) return 0u;
+
+    uint32_t cand_cap = 1024u, cand_len = 0u;
+    TwiSeedlessCorridor *cands = (TwiSeedlessCorridor *)malloc((size_t)cand_cap * sizeof(TwiSeedlessCorridor));
+    if (!cands) {
+        free(M_tile);
+        return 0u;
+    }
+
+    for (uint32_t tu = 0u; tu < u_cnt; tu += TILE) {
+        uint32_t u_tile = (tu + STRIDE <= u_cnt) ? STRIDE : (u_cnt - tu);
+        uint32_t u_core = (tu + TILE   <= u_cnt - 5u) ? TILE : ((u_cnt > tu + 5u) ? (u_cnt - 5u - tu) : 0u);
+        if (u_core == 0u) break;
+
+        for (uint32_t tv = 0u; tv < v_cnt; tv += TILE) {
+            uint32_t v_tile = (tv + STRIDE <= v_cnt) ? STRIDE : (v_cnt - tv);
+            uint32_t v_core = (tv + TILE   <= v_cnt - 6u) ? TILE : ((v_cnt > tv + 6u) ? (v_cnt - 6u - tv) : 0u);
+            if (v_core <= 1u) break;
+
+            // 1. Compute INT8 GEMM tile M[r, c] = E_T[u] . C_Q[v] - b_T[u] - b_Q[v]
+            for (uint32_t r = 0u; r < u_tile; r++) {
+                const uint32_t ug = u_beg + tu + r;
+                const uint8_t *et_r = et_u8 + (size_t)ug * 128;
+                const int32_t bt_r  = bt_s32[ug];
+                int32_t *mrow = M_tile + (size_t)r * STRIDE;
+
+                for (uint32_t c = 0u; c < v_tile; c++) {
+                    const uint32_t vg = v_beg + tv + c;
+                    mrow[c] = dot128_u8_s8(et_r, cq_s8 + (size_t)vg * 128) - bt_r - bq_s32[vg];
+                }
+            }
+
+            // 2. Fused 6-bin (96-bp) Diagonal Hough Corridor Peak Scan (`max(M[r,c], M[r,c+-1]-pen)`)
+            for (uint32_t r = 0u; r < u_core; r++) {
+                for (uint32_t c = 1u; c < v_core; c++) {
+                    // Quick single-cell reject before 6-bin sum: if first & middle bin both negative, skip in O(1)!
+                    if (M_tile[(size_t)r * STRIDE + c] <= 0 &&
+                        M_tile[(size_t)(r + 2u) * STRIDE + (c + 2u)] <= 0) {
+                        continue;
+                    }
+                    int32_t tot = 0;
+                    for (uint32_t k = 0u; k < 6u; k++) {
+                        const int32_t *mr = M_tile + (size_t)(r + k) * STRIDE;
+                        uint32_t ck = c + k;
+                        int32_t s0 = mr[ck];
+                        int32_t sm = mr[ck - 1u] - TWI_B_INDEL16_PEN;
+                        int32_t sp = (ck + 1u < v_tile) ? (mr[ck + 1u] - TWI_B_INDEL16_PEN) : sm;
+                        tot += twi_b_max3(s0, sm, sp);
+                    }
+                    if (tot >= corridor_thresh) {
+                        if (cand_len == cand_cap) {
+                            cand_cap <<= 1;
+                            cands = (TwiSeedlessCorridor *)realloc(cands, (size_t)cand_cap * sizeof(TwiSeedlessCorridor));
+                        }
+                        cands[cand_len].tb             = (u_beg + tu + r) << 4;
+                        cands[cand_len].qb             = (v_beg + tv + c) << 4;
+                        cands[cand_len].len_bp         = 96u;
+                        cands[cand_len].corridor_score = tot;
+                        cand_len++;
+                    }
+                }
+            }
+        }
+    }
+    free(M_tile);
+
+    if (cand_len == 0u) {
+        free(cands);
+        return 0u;
+    }
+
+    // Non-maximum suppression (greedy highest-corridor-score first, 64-bp NMS radius along Target)
+    qsort(cands, cand_len, sizeof(TwiSeedlessCorridor), cmp_corridor_desc);
+    uint32_t n_kept = 0u;
+    for (uint32_t i = 0u; i < cand_len && n_kept < max_out; i++) {
+        int dup = 0;
+        for (uint32_t j = 0u; j < n_kept; j++) {
+            int32_t dt = (int32_t)cands[i].tb - (int32_t)out_corridors[j].tb;
+            int32_t dq = (int32_t)cands[i].qb - (int32_t)out_corridors[j].qb;
+            if (dt >= -64 && dt <= 64 && dq >= -64 && dq <= 64) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup) {
+            out_corridors[n_kept++] = cands[i];
+        }
+    }
+    free(cands);
+    return n_kept;
+}

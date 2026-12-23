@@ -1,0 +1,31 @@
+{
+  "engine_b_validation_calibration": {
+    "best_epoch": 44,
+    "corridor_thresh_6bin": 10520,
+    "cell_step_bias": 876,
+    "val_recall_all_pct": 54.17,
+    "val_recall_zero_seed_pct": 30.28,
+    "val_recall_zero_seed_cds_pct": 66.43,
+    "val_recall_high_gc70_pct": 66.23,
+    "val_decoy_rejection_pct": 99.9022
+  },
+  "bit_exact_max_emb_diff": 0,
+  "bit_exact_max_corridor_diff": 0,
+  "cactus_1mbp_x_1mbp_mfu": {
+    "cactus_chunk_bp": 1000000,
+    "tokens_per_1mbp": 62500,
+    "embedding_dim": 128,
+    "single_seq_embedding_mb": 7.629,
+    "pair_l2_footprint_mb": 15.259,
+    "lineshine_lx2_cluster_l2_mb": 28.5,
+    "fits_100pct_in_lx2_cluster_l2": true,
+    "encode_1mbp_ms_a6000": 15.581,
+    "cactus_1mbp_x_1mbp_tiled_int8_gemm_ms": 22.642,
+    "sustained_int8_tensor_core_tops": 44.11,
+    "a6000_peak_1800mhz_tops": 309.65,
+    "a6000_sustained_clock_1550mhz_peak_tops": 266.6,
+    "mfu_vs_1800mhz_boost_pct": 14.25,
+    "mfu_vs_1550mhz_sustained_pct": 16.55,
+    "projected_lineshine_lx2_1socket_1mbp_x_1mbp_ms": 1.486
+  }
+}

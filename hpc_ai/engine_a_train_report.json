@@ -1,0 +1,35 @@
+{
+  "validation_calibration": {
+    "best_epoch": 16,
+    "thresh_q10": -6016,
+    "min_prob_equiv": 0.002801,
+    "val_recall_all_pct": 99.81,
+    "val_recall_cds_pct": 99.74,
+    "val_recall_high_gc70_pct": 99.44,
+    "val_cross_chr_rejection_pct": 99.85,
+    "val_cross_chr_fpr_pct": 0.15,
+    "val_same_chr_ectopic_fpr_pct": 0.2557,
+    "val_fdr_pct": 1.8583,
+    "intrinsic_zero_synteny_cds_vs_crosschr_auc": 0.987
+  },
+  "classical_gc_chain_val_ablation": {
+    "thresh_q10": -30728,
+    "val_recall_all_pct": 99.87,
+    "val_recall_cds_pct": 99.84,
+    "val_recall_high_gc70_pct": 100.0,
+    "val_cross_chr_rejection_pct": 99.8502,
+    "val_same_chr_ectopic_fpr_pct": 0.3575
+  },
+  "bit_exact_gpu_vs_int32_max_diff": 0,
+  "a6000_tensor_core_mfu": {
+    "gpu_name": "NVIDIA RTX A6000",
+    "sm_count": 84,
+    "engine_a_16k_hsps_layer_ms": 2.564,
+    "engine_a_hsps_per_sec_4blocks": 1420228,
+    "engine_a_fp16_tflops": 30.16,
+    "int8_tensor_core_tops": 70.95,
+    "int8_peak_1800mhz_tops": 309.65,
+    "int8_mfu_vs_1800mhz_pct": 22.91,
+    "int8_mfu_vs_sustained_1550mhz_pct": 26.61
+  }
+}

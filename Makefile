@@ -30,7 +30,7 @@ VERSION_DEFS := \
 	-DREVISION_DATE="\"20260928\"" \
 	-DSUBVERSION_REV="\"\""
 
-BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -Ilz_glue -Ithird_party/libdeflate
+BASE_DEFS := -D_FILE_OFFSET_BITS=64 -D_LARGEFILE_SOURCE -Dscore_type=I $(VERSION_DEFS) -I. -Ilz_glue -Ihpc_ai -Ithird_party/libdeflate
 WARN_BASE := -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable
 
 AVX512_PORTABLE_FLAGS   := -march=x86-64-v3 -mavx512f -mavx512cd -mavx512bw -mavx512dq -mavx512vl -mavx512vbmi -mavx512vbmi2 -mavx512bitalg -mavx512vnni
@@ -141,8 +141,16 @@ LDEF_SRCS = \
 	third_party/libdeflate/lib/utils.c \
 	third_party/libdeflate/lib/x86/cpu_features.c
 
+HPC_AI_SRCS = \
+	hpc_ai/twilight_featurizer.c \
+	hpc_ai/twilight_engine_a.c \
+	hpc_ai/twilight_featurizer_b.c \
+	hpc_ai/twilight_engine_b.c \
+	hpc_ai/twilight_lastz_bridge.c
+
 GLUE_CORE_OBJS = $(GLUE_CORE_SRCS:.c=.o)
 GLUE_CLI_OBJS  = $(GLUE_CLI_SRCS:.c=.o)
+HPC_AI_OBJS    = $(HPC_AI_SRCS:.c=.o)
 CORE_OBJS      = fast_engine.o $(GLUE_CORE_OBJS)
 LDEF_OBJS      = $(LDEF_SRCS:.c=.o)
 
@@ -160,7 +168,7 @@ bench_1core: bench_1core.o $(CORE_OBJS)
 rabbitlastz-fill: alnfill_fast.o fast_red.o $(CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
-rabbitlastz: fast_cli_bridge.o fast_red.o $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
+rabbitlastz: fast_cli_bridge.o fast_red.o $(HPC_AI_OBJS) $(GLUE_CLI_OBJS) $(GLUE_CORE_OBJS) $(LDEF_OBJS)
 	$(CC) $^ -o $@ $(LDFLAGS)
 
 dropin: rabbitlastz rabbitlastz-fill
@@ -179,7 +187,7 @@ static-release:
 	bash scripts/build_static_release.sh
 
 clean:
-	rm -f *.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
+	rm -f *.o hpc_ai/*.o lz_glue/*.o third_party/libdeflate/lib/*.o third_party/libdeflate/lib/x86/*.o \
 	      bench_1core rabbitlastz rabbitlastz-fill alnfill_fast fast_lastz \
 	      *.profraw *.profdata *.gcda *.gcno
 	rm -rf dropin
