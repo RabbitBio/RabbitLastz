@@ -11,6 +11,8 @@
 
 #if defined(__ARM_FEATURE_SME)
 #include <arm_sme.h>
+#elif defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SVE2)
+#include <arm_sve.h>
 #endif
 
 static inline int32_t twi_b_clamp_u7(int32_t v) {
@@ -75,7 +77,242 @@ static void twi_b_init_packed(void) {
 
 #endif
 
-#if defined(__AVX512VNNI__)
+#if defined(__ARM_FEATURE_SME)
+
+// Pure streaming SME inner kernel (zero libc calls inside streaming mode!)
+__arm_locally_streaming __arm_new("za")
+static int gemm_b_sme_panel(
+    const uint8_t (* restrict x_panel)[64],
+    int m_rem,
+    int K,
+    int N16_blks,
+    const int8_t (* restrict w_pk)[64],
+    const int32_t * restrict bias,
+    int shift,
+    uint8_t * restrict y_dst
+) {
+    if (svcntb() != 64u) return 0;
+    const int N  = N16_blks * 16;
+    const int k4 = K >> 2;
+    const svbool_t p8  = svptrue_b8();
+    const svbool_t p32 = svptrue_b32();
+    const svint32_t v_rnd  = svdup_n_s32(1 << (shift - 1));
+    const svint32_t v_zero = svdup_n_s32(0);
+    const svint32_t v_hi   = svdup_n_s32(127);
+    const svuint32_t v_sh  = svdup_n_u32((uint32_t)shift);
+
+    for (int nb0 = 0; nb0 < N16_blks; nb0 += 4) {
+        const int8_t (*w0)[64] = w_pk + (nb0 + 0) * k4;
+        const int8_t (*w1)[64] = w_pk + (nb0 + 1) * k4;
+        const int8_t (*w2)[64] = w_pk + (nb0 + 2) * k4;
+        const int8_t (*w3)[64] = w_pk + (nb0 + 3) * k4;
+
+        svzero_za();
+        for (int g = 0; g < k4; g++) {
+            svuint8_t zn = svld1_u8(p8, x_panel[g]);
+            svusmopa_za32_u8_m(0, p8, p8, zn, svld1_s8(p8, w0[g]));
+            svusmopa_za32_u8_m(1, p8, p8, zn, svld1_s8(p8, w1[g]));
+            svusmopa_za32_u8_m(2, p8, p8, zn, svld1_s8(p8, w2[g]));
+            svusmopa_za32_u8_m(3, p8, p8, zn, svld1_s8(p8, w3[g]));
+        }
+
+        const svint32_t b0 = svadd_s32_x(p32, svld1_s32(p32, bias + (nb0 + 0) * 16), v_rnd);
+        const svint32_t b1 = svadd_s32_x(p32, svld1_s32(p32, bias + (nb0 + 1) * 16), v_rnd);
+        const svint32_t b2 = svadd_s32_x(p32, svld1_s32(p32, bias + (nb0 + 2) * 16), v_rnd);
+        const svint32_t b3 = svadd_s32_x(p32, svld1_s32(p32, bias + (nb0 + 3) * 16), v_rnd);
+
+        for (int r = 0; r < m_rem; r++) {
+            int8_t *dst = (int8_t *)(y_dst + (size_t)r * N + nb0 * 16);
+            svint32_t z0 = svread_hor_za32_s32_m(v_zero, p32, 0, (uint32_t)r);
+            svint32_t z1 = svread_hor_za32_s32_m(v_zero, p32, 1, (uint32_t)r);
+            svint32_t z2 = svread_hor_za32_s32_m(v_zero, p32, 2, (uint32_t)r);
+            svint32_t z3 = svread_hor_za32_s32_m(v_zero, p32, 3, (uint32_t)r);
+
+            z0 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, svadd_s32_x(p32, z0, b0), v_sh), v_zero), v_hi);
+            z1 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, svadd_s32_x(p32, z1, b1), v_sh), v_zero), v_hi);
+            z2 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, svadd_s32_x(p32, z2, b2), v_sh), v_zero), v_hi);
+            z3 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, svadd_s32_x(p32, z3, b3), v_sh), v_zero), v_hi);
+
+            svst1b_s32(p32, dst +  0, z0);
+            svst1b_s32(p32, dst + 16, z1);
+            svst1b_s32(p32, dst + 32, z2);
+            svst1b_s32(p32, dst + 48, z3);
+        }
+    }
+    return 1;
+}
+
+static int gemm_b_sme(
+    const uint8_t * restrict x_mk,
+    int M,
+    int K,
+    int N16_blks, // 4 (N=64) or 8 (N=128)
+    const int8_t (* restrict w_pk)[64],
+    const int32_t * restrict bias,
+    int shift,
+    uint8_t * restrict y_mn
+) {
+    const int N  = N16_blks * 16;
+    const int k4 = K >> 2;
+    uint8_t x_panel[64][64] __attribute__((aligned(64)));
+
+    for (int m0 = 0; m0 < M; m0 += 16) {
+        const int m_rem = (m0 + 16 <= M) ? 16 : (M - m0);
+        for (int g = 0; g < k4; g++) {
+            uint8_t *dst_g = x_panel[g];
+            int r = 0;
+            for (; r < m_rem; r++) {
+                memcpy(dst_g + 4 * r, x_mk + (size_t)(m0 + r) * K + 4 * g, 4);
+            }
+            if (r < 16) memset(dst_g + 4 * r, 0, (size_t)(16 - r) * 4);
+        }
+        if (!gemm_b_sme_panel(x_panel, m_rem, K, N16_blks, w_pk, bias, shift, y_mn + (size_t)m0 * N)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Pure streaming SME 32x32 4-tile Corridor GEMM inner sweep (zero libc calls inside streaming mode!)
+__arm_locally_streaming __arm_new("za")
+static int tiled_gemm_sweep_sme(
+    const uint8_t (* restrict a_pk)[32][64],
+    const int32_t * restrict bt_tile,
+    uint32_t u_tile,
+    const int8_t  (* restrict b_pk)[32][64],
+    const int32_t * restrict bq_tile,
+    uint32_t v_tile,
+    int32_t       * restrict M_tile,
+    uint32_t stride
+) {
+    if (svcntb() != 64u) return 0;
+    const uint32_t u_blks = (u_tile + 15u) >> 4;
+    const uint32_t v_blks = (v_tile + 15u) >> 4;
+    const svbool_t p8  = svptrue_b8();
+    const svbool_t p32 = svptrue_b32();
+    const svint32_t v_zero = svdup_n_s32(0);
+
+    // 32x32 4-tile ZA0..ZA3 outer-product sweep
+    for (uint32_t ub = 0u; ub < u_blks; ub += 2u) {
+        const uint32_t r0_base = ub << 4;
+        const uint32_t r0_rem  = (r0_base + 16u <= u_tile) ? 16u : (u_tile - r0_base);
+        const int      has_u1  = (ub + 1u < u_blks);
+        const uint32_t r1_base = (ub + 1u) << 4;
+        const uint32_t r1_rem  = has_u1 ? ((r1_base + 16u <= u_tile) ? 16u : (u_tile - r1_base)) : 0u;
+        const uint8_t (*A0)[64] = a_pk[ub];
+        const uint8_t (*A1)[64] = has_u1 ? a_pk[ub + 1u] : a_pk[ub];
+
+        for (uint32_t vb = 0u; vb < v_blks; vb += 2u) {
+            const uint32_t c0_base = vb << 4;
+            const svbool_t pc0     = svwhilelt_b32(c0_base, v_tile);
+            const int      has_v1  = (vb + 1u < v_blks);
+            const uint32_t c1_base = (vb + 1u) << 4;
+            const svbool_t pc1     = has_v1 ? svwhilelt_b32(c1_base, v_tile) : svpfalse_b();
+            const int8_t (*B0)[64] = b_pk[vb];
+            const int8_t (*B1)[64] = has_v1 ? b_pk[vb + 1u] : b_pk[vb];
+
+            svzero_za();
+            if (has_u1 && has_v1) {
+                for (uint32_t g = 0u; g < 32u; g++) {
+                    svuint8_t a0 = svld1_u8(p8, A0[g]);
+                    svuint8_t a1 = svld1_u8(p8, A1[g]);
+                    svint8_t  b0 = svld1_s8(p8, B0[g]);
+                    svint8_t  b1 = svld1_s8(p8, B1[g]);
+                    svusmopa_za32_u8_m(0, p8, p8, a0, b0);
+                    svusmopa_za32_u8_m(1, p8, p8, a0, b1);
+                    svusmopa_za32_u8_m(2, p8, p8, a1, b0);
+                    svusmopa_za32_u8_m(3, p8, p8, a1, b1);
+                }
+            } else {
+                for (uint32_t g = 0u; g < 32u; g++) {
+                    svuint8_t a0 = svld1_u8(p8, A0[g]);
+                    svint8_t  b0 = svld1_s8(p8, B0[g]);
+                    svusmopa_za32_u8_m(0, p8, p8, a0, b0);
+                    if (has_v1) svusmopa_za32_u8_m(1, p8, p8, a0, svld1_s8(p8, B1[g]));
+                    if (has_u1) {
+                        svuint8_t a1 = svld1_u8(p8, A1[g]);
+                        svusmopa_za32_u8_m(2, p8, p8, a1, b0);
+                        if (has_v1) svusmopa_za32_u8_m(3, p8, p8, a1, svld1_s8(p8, B1[g]));
+                    }
+                }
+            }
+
+            const svint32_t v_bq0 = svld1_s32(pc0, bq_tile + c0_base);
+            const svint32_t v_bq1 = has_v1 ? svld1_s32(pc1, bq_tile + c1_base) : v_zero;
+
+            for (uint32_t r = 0u; r < r0_rem; r++) {
+                int32_t *mrow = M_tile + (size_t)(r0_base + r) * stride;
+                svint32_t v_bt = svdup_n_s32(bt_tile[r0_base + r]);
+                svint32_t z0 = svread_hor_za32_s32_m(v_zero, p32, 0, r);
+                svst1_s32(pc0, mrow + c0_base, svsub_s32_x(p32, svsub_s32_x(p32, z0, v_bt), v_bq0));
+                if (has_v1) {
+                    svint32_t z1 = svread_hor_za32_s32_m(v_zero, p32, 1, r);
+                    svst1_s32(pc1, mrow + c1_base, svsub_s32_x(p32, svsub_s32_x(p32, z1, v_bt), v_bq1));
+                }
+            }
+            if (has_u1) {
+                for (uint32_t r = 0u; r < r1_rem; r++) {
+                    int32_t *mrow = M_tile + (size_t)(r1_base + r) * stride;
+                    svint32_t v_bt = svdup_n_s32(bt_tile[r1_base + r]);
+                    svint32_t z2 = svread_hor_za32_s32_m(v_zero, p32, 2, r);
+                    svst1_s32(pc0, mrow + c0_base, svsub_s32_x(p32, svsub_s32_x(p32, z2, v_bt), v_bq0));
+                    if (has_v1) {
+                        svint32_t z3 = svread_hor_za32_s32_m(v_zero, p32, 3, r);
+                        svst1_s32(pc1, mrow + c1_base, svsub_s32_x(p32, svsub_s32_x(p32, z3, v_bt), v_bq1));
+                    }
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+// Pack A/B in normal mode once per 512x512 tile, then enter SME streaming once for all 1,024 USMOPA tiles!
+static int tiled_gemm_tile_sme(
+    const uint8_t * restrict et_tile,
+    const int32_t * restrict bt_tile,
+    uint32_t u_tile,
+    const int8_t  * restrict cq_tile,
+    const int32_t * restrict bq_tile,
+    uint32_t v_tile,
+    int32_t       * restrict M_tile,
+    uint32_t stride,
+    uint8_t (* restrict a_pk)[32][64],
+    int8_t  (* restrict b_pk)[32][64]
+) {
+    const uint32_t u_blks = (u_tile + 15u) >> 4;
+    const uint32_t v_blks = (v_tile + 15u) >> 4;
+
+    for (uint32_t ub = 0u; ub < u_blks; ub++) {
+        uint32_t r_base = ub << 4;
+        uint32_t r_rem  = (r_base + 16u <= u_tile) ? 16u : (u_tile - r_base);
+        for (uint32_t g = 0u; g < 32u; g++) {
+            uint8_t *dst = a_pk[ub][g];
+            uint32_t r = 0u;
+            for (; r < r_rem; r++) {
+                memcpy(dst + 4u * r, et_tile + (size_t)(r_base + r) * 128u + 4u * g, 4u);
+            }
+            if (r < 16u) memset(dst + 4u * r, 0, (size_t)(16u - r) * 4u);
+        }
+    }
+
+    for (uint32_t vb = 0u; vb < v_blks; vb++) {
+        uint32_t c_base = vb << 4;
+        uint32_t c_rem  = (c_base + 16u <= v_tile) ? 16u : (v_tile - c_base);
+        for (uint32_t g = 0u; g < 32u; g++) {
+            int8_t *dst = b_pk[vb][g];
+            uint32_t c = 0u;
+            for (; c < c_rem; c++) {
+                memcpy(dst + 4u * c, cq_tile + (size_t)(c_base + c) * 128u + 4u * g, 4u);
+            }
+            if (c < 16u) memset(dst + 4u * c, 0, (size_t)(16u - c) * 4u);
+        }
+    }
+
+    return tiled_gemm_sweep_sme(a_pk, bt_tile, u_tile, b_pk, bq_tile, v_tile, M_tile, stride);
+}
+
+#elif defined(__AVX512VNNI__)
 
 static void gemm_b_vnni(
     const uint8_t * restrict x_mk,
@@ -261,7 +498,34 @@ static uint32_t encode_window_raw_u8(
     twilight_extract_seq4_u8_range_ex(seq, seq_len, pad_beg, pad_n16, g_eng_b_ignore_softmask, x4, rep_pad);
 
     build_b_im2col_k3(x4, (int)pad_n4, 64, 1, z);
-#if defined(__AVX512VNNI__)
+#if defined(__ARM_FEATURE_SME)
+    if (gemm_b_sme(z, (int)pad_n4, 192, 4, &g_pkb_stem[0][0], g_twi_b_stem_b, 9, h)) {
+        const int dils[3] = { 1, 2, 4 };
+        const int8_t (*bpks[3])[64] = { &g_pkb_blk0[0][0], &g_pkb_blk1[0][0], &g_pkb_blk2[0][0] };
+        const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
+        for (int bi = 0; bi < 3; bi++) {
+            build_b_im2col_k3(h, (int)pad_n4, 64, dils[bi], z);
+            gemm_b_sme(z, (int)pad_n4, 192, 4, bpks[bi], bbs[bi], 9, dl);
+            for (size_t i = 0; i < (size_t)pad_n4 * 64; i++) {
+                h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
+            }
+        }
+        gemm_b_sme(h + (size_t)(left_skip_16 << 2) * 64, (int)u_cnt, 256, 8, &g_pkb_proj[0][0], g_twi_b_proj_b, 9, out_e_u8);
+    } else {
+        gemm_b_scalar(z, (int)pad_n4, 192, 64, g_twi_b_stem_w, g_twi_b_stem_b, 9, h);
+        const int dils[3] = { 1, 2, 4 };
+        const int8_t  *bws[3] = { g_twi_b_blk0_w, g_twi_b_blk1_w, g_twi_b_blk2_w };
+        const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
+        for (int bi = 0; bi < 3; bi++) {
+            build_b_im2col_k3(h, (int)pad_n4, 64, dils[bi], z);
+            gemm_b_scalar(z, (int)pad_n4, 192, 64, bws[bi], bbs[bi], 9, dl);
+            for (size_t i = 0; i < (size_t)pad_n4 * 64; i++) {
+                h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
+            }
+        }
+        gemm_b_scalar(h + (size_t)(left_skip_16 << 2) * 64, (int)u_cnt, 256, 128, g_twi_b_proj_w, g_twi_b_proj_b, 9, out_e_u8);
+    }
+#elif defined(__AVX512VNNI__)
     gemm_b_vnni(z, (int)pad_n4, 192, 4, &g_pkb_stem[0][0], g_twi_b_stem_b, 9, h);
     const int dils[3] = { 1, 2, 4 };
     const int8_t (*bpks[3])[64] = { &g_pkb_blk0[0][0], &g_pkb_blk1[0][0], &g_pkb_blk2[0][0] };
@@ -396,6 +660,15 @@ static inline int32_t dot128_u8_s8(const uint8_t * restrict a_u8, const int8_t *
     s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
     s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
     return _mm_cvtsi128_si32(s4);
+#elif defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+    const svbool_t p32 = svptrue_b32();
+    svint32_t acc = svdup_n_s32(0);
+    const uint64_t vl = svcntb();
+    for (uint64_t off = 0; off < 128u; off += vl) {
+        svbool_t pg = svwhilelt_b8(off, (uint64_t)128u);
+        acc = svusdot_s32(acc, svld1_u8(pg, a_u8 + off), svld1_s8(pg, b_s8 + off));
+    }
+    return (int32_t)svaddv_s32(p32, acc);
 #else
     int32_t acc = 0;
     for (int c = 0; c < 128; c++) acc += (int32_t)a_u8[c] * (int32_t)b_s8[c];
@@ -433,9 +706,18 @@ uint32_t twilight_engine_b_tiled_gemm_corridors(
     int32_t *M_tile = (int32_t *)malloc((size_t)STRIDE * STRIDE * sizeof(int32_t));
     if (!M_tile) return 0u;
 
+#if defined(__ARM_FEATURE_SME)
+    const uint32_t MAX_BLKS = (STRIDE + 15u) >> 4;
+    uint8_t (*a_pk)[32][64] = (uint8_t (*)[32][64])aligned_alloc(64, (size_t)MAX_BLKS * 32u * 64u);
+    int8_t  (*b_pk)[32][64] = (int8_t  (*)[32][64])aligned_alloc(64, (size_t)MAX_BLKS * 32u * 64u);
+#endif
+
     uint32_t cand_cap = 1024u, cand_len = 0u;
     TwiSeedlessCorridor *cands = (TwiSeedlessCorridor *)malloc((size_t)cand_cap * sizeof(TwiSeedlessCorridor));
     if (!cands) {
+#if defined(__ARM_FEATURE_SME)
+        free(a_pk); free(b_pk);
+#endif
         free(M_tile);
         return 0u;
     }
@@ -451,15 +733,26 @@ uint32_t twilight_engine_b_tiled_gemm_corridors(
             if (v_core <= 1u) break;
 
             // 1. Compute INT8 GEMM tile M[r, c] = E_T[u] . C_Q[v] - b_T[u] - b_Q[v]
-            for (uint32_t r = 0u; r < u_tile; r++) {
-                const uint32_t ug = u_beg + tu + r;
-                const uint8_t *et_r = et_u8 + (size_t)ug * 128;
-                const int32_t bt_r  = bt_s32[ug];
-                int32_t *mrow = M_tile + (size_t)r * STRIDE;
+            int sme_done = 0;
+#if defined(__ARM_FEATURE_SME)
+            if (a_pk && b_pk) {
+                sme_done = tiled_gemm_tile_sme(
+                    et_u8  + (size_t)(u_beg + tu) * 128u, bt_s32 + (u_beg + tu), u_tile,
+                    cq_s8  + (size_t)(v_beg + tv) * 128u, bq_s32 + (v_beg + tv), v_tile,
+                    M_tile, STRIDE, a_pk, b_pk);
+            }
+#endif
+            if (!sme_done) {
+                for (uint32_t r = 0u; r < u_tile; r++) {
+                    const uint32_t ug = u_beg + tu + r;
+                    const uint8_t *et_r = et_u8 + (size_t)ug * 128;
+                    const int32_t bt_r  = bt_s32[ug];
+                    int32_t *mrow = M_tile + (size_t)r * STRIDE;
 
-                for (uint32_t c = 0u; c < v_tile; c++) {
-                    const uint32_t vg = v_beg + tv + c;
-                    mrow[c] = dot128_u8_s8(et_r, cq_s8 + (size_t)vg * 128) - bt_r - bq_s32[vg];
+                    for (uint32_t c = 0u; c < v_tile; c++) {
+                        const uint32_t vg = v_beg + tv + c;
+                        mrow[c] = dot128_u8_s8(et_r, cq_s8 + (size_t)vg * 128) - bt_r - bq_s32[vg];
+                    }
                 }
             }
 
@@ -495,6 +788,10 @@ uint32_t twilight_engine_b_tiled_gemm_corridors(
             }
         }
     }
+#if defined(__ARM_FEATURE_SME)
+    free(a_pk);
+    free(b_pk);
+#endif
     free(M_tile);
 
     if (cand_len == 0u) {

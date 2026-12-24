@@ -69,6 +69,8 @@
 #include "sequences.h"			// interface to this module
 #if defined(__AVX512VBMI__) || defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__ARM_FEATURE_SVE2)
+#include <arm_sve.h>
 #endif
 
 extern FILE* fast_lastz_open_seq_stream (const char* filename) __attribute__((weak));
@@ -7932,6 +7934,28 @@ static void revcomp_in_place
 			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutex2var_epi8 (v_cmp0, vrL, v_cmp1));
 			}
 		}
+#elif defined(__ARM_FEATURE_SVE2)
+	if (seqLen >= 128 && nucToComplement != NULL && svcntb() == 64u)
+		{
+		const svbool_t pg = svptrue_b8();
+		const svuint8x2_t v_cmp = svcreate2_u8(
+			svld1_u8(pg, nucToComplement + 0),
+			svld1_u8(pg, nucToComplement + 64)
+		);
+		unspos half = seqLen >> 1;
+		for ( ; off + 64 <= half ; off += 64)
+			{
+			svuint8_t vL = svld1_u8(pg, _seq + off);
+			svuint8_t vR = svld1_u8(pg, _seq + seqLen - 64 - off);
+			svbool_t hi_bit = svcmpge_n_u8(pg, svorr_u8_x(pg, vL, vR), 128u);
+			if (__builtin_expect (svptest_any(pg, hi_bit), 0))
+				break;
+			svuint8_t vrL = svrev_u8(vL);
+			svuint8_t vrR = svrev_u8(vR);
+			svst1_u8(pg, _seq + off,               svtbl2_u8(v_cmp, vrR));
+			svst1_u8(pg, _seq + seqLen - 64 - off, svtbl2_u8(v_cmp, vrL));
+			}
+		}
 #elif defined(__AVX2__)
 	if (seqLen >= 64 && nucToComplement == nuc_to_complement)
 		{
@@ -7993,6 +8017,19 @@ static void reverse_in_place
 			__m512i vR = _mm512_loadu_si512 ((const void*) (_seq + seqLen - 64 - off));
 			_mm512_storeu_si512 ((void*) (_seq + off),               _mm512_permutexvar_epi8 (v_rev, vR));
 			_mm512_storeu_si512 ((void*) (_seq + seqLen - 64 - off), _mm512_permutexvar_epi8 (v_rev, vL));
+			}
+		}
+#elif defined(__ARM_FEATURE_SVE2)
+	if (seqLen >= 128 && svcntb() == 64u)
+		{
+		const svbool_t pg = svptrue_b8();
+		unspos half = seqLen >> 1;
+		for ( ; off + 64 <= half ; off += 64)
+			{
+			svuint8_t vL = svld1_u8(pg, _seq + off);
+			svuint8_t vR = svld1_u8(pg, _seq + seqLen - 64 - off);
+			svst1_u8(pg, _seq + off,               svrev_u8(vR));
+			svst1_u8(pg, _seq + seqLen - 64 - off, svrev_u8(vL));
 			}
 		}
 #elif defined(__AVX2__)
@@ -8187,6 +8224,16 @@ void strncpy_reverse
 		{
 		__m512i v = _mm512_loadu_si512 ((const void*) (s + len - 64 - i));
 		_mm512_storeu_si512 ((void*) (d + i), _mm512_permutexvar_epi8 (v_rev, v));
+		}
+#elif defined(__ARM_FEATURE_SVE2)
+	if (svcntb() == 64u)
+		{
+		const svbool_t pg = svptrue_b8();
+		for ( ; i + 64 <= len ; i += 64)
+			{
+			svuint8_t v = svld1_u8(pg, (const uint8_t *)(s + len - 64 - i));
+			svst1_u8(pg, (uint8_t *)(d + i), svrev_u8(v));
+			}
 		}
 #elif defined(__AVX2__)
 	{

@@ -6,7 +6,9 @@
 #include <string.h>
 #include <time.h>
 #include <sys/mman.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
 
 #include "fast_engine.h"
 

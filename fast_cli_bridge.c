@@ -18,7 +18,12 @@
 #include <linux/futex.h>
 #include <limits.h>
 #include <dirent.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#endif
+#if defined(FAST_LASTZ_USE_OPENMP)
+#include <omp.h>
+#endif
 
 #include "fast_cli_bridge.h"
 #include "hpc_ai/twilight_lastz_bridge.h"
@@ -40,7 +45,11 @@
 // 0. Thread Count Configuration
 // ============================================================================
 
+#if defined(__aarch64__)
+#define CLI_MAX_THREADS 640
+#else
 #define CLI_MAX_THREADS 160
+#endif
 
 static int       g_cli_threads       = 1;
 static int       g_cli_threads_init  = 0;
@@ -245,11 +254,17 @@ void fast_lastz_cli_set_threads(int n) {
     if (n > CLI_MAX_THREADS) n = CLI_MAX_THREADS;
     g_cli_threads = n;
     g_cli_threads_init = 1;
+#if defined(FAST_LASTZ_USE_OPENMP)
+    omp_set_num_threads(g_cli_threads);
+#endif
 }
 
 int fast_lastz_cli_get_threads(void) {
     if (__builtin_expect(!g_cli_threads_init, 0)) {
-        const char *e = getenv("RABBITLASTZ_THREADS");
+        genpaf_get_threads_fn  = fast_lastz_cli_get_threads;
+        genpaf_parallel_run_fn = fast_lastz_cli_parallel_run;
+        const char *e = getenv("LASTZ_THREADS");
+        if (!e) e = getenv("RABBITLASTZ_THREADS");
         if (!e) e = getenv("CACTUS_LASTZ_THREADS");
         if (e && e[0]) {
             int v = atoi(e);
@@ -257,6 +272,14 @@ int fast_lastz_cli_get_threads(void) {
                 if (v > CLI_MAX_THREADS) v = CLI_MAX_THREADS;
                 g_cli_threads = v;
             }
+#if defined(FAST_LASTZ_USE_OPENMP)
+        } else if (getenv("OMP_NUM_THREADS") != NULL) {
+            int v = omp_get_max_threads();
+            if (v >= 1) {
+                if (v > CLI_MAX_THREADS) v = CLI_MAX_THREADS;
+                g_cli_threads = v;
+            }
+#endif
         }
         g_cli_threads_init = 1;
     }
@@ -900,7 +923,11 @@ alignel *fast_lastz_cli_gapped_extend_mt(
 // 3. Multi-ISA Parameterized Seed + X-Drop Engine (AVX-512 & AVX2+BMI2)
 // ============================================================================
 
-#if !((defined(__AVX512BW__) && defined(__BMI2__)) || (defined(__AVX2__) && defined(__BMI2__)))
+#if defined(__aarch64__)
+
+#include "arm_sve2_engine.h"
+
+#elif !((defined(__AVX512BW__) && defined(__BMI2__)) || (defined(__AVX2__) && defined(__BMI2__)))
 
 typedef struct {
     int   tid;

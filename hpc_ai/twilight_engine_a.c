@@ -98,7 +98,11 @@ static int gemm_m16_k_64_sme_tiles(
         svzero_za();
         for (int g = 0; g < k4; g++) {
             for (int r = 0; r < 16; r++) {
-                memcpy(x_col64 + 4 * r, x_mk + (size_t)(m0 + r) * K + 4 * g, 4);
+                const uint8_t *src4 = x_mk + (size_t)(m0 + r) * K + 4 * g;
+                x_col64[4 * r + 0] = src4[0];
+                x_col64[4 * r + 1] = src4[1];
+                x_col64[4 * r + 2] = src4[2];
+                x_col64[4 * r + 3] = src4[3];
             }
             svuint8_t zn = svld1_u8(p8, x_col64);
             svusmopa_za32_u8_m(0, p8, p8, zn, svld1_s8(p8, w0[g]));

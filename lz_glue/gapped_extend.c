@@ -75,6 +75,8 @@
 #define  gapped_extend_owner	// (make this the owner of its globals)
 #if defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__ARM_FEATURE_SVE2)
+#include <arm_sve.h>
 #endif
 #include "gapped_extend.h"		// interface to this module
 
@@ -4183,9 +4185,13 @@ static score ydrop_one_sided_align
 	if ((N <= 0) || (M <= 0))
 		{ *(_end1) = *(_end2) = 0; return 0; }
 
-#if !defined(__AVX512BW__) && !defined(__AVX2__)
+#if !defined(__AVX512BW__) && !defined(__AVX2__) && !defined(__ARM_FEATURE_SVE2)
 	return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
 #else
+#if defined(__ARM_FEATURE_SVE2)
+	if (svcnth() != 32u)
+		return ydrop_one_sided_align_scalar32(io, reversed, A, B, M, N, trimToPeak, script, _end1, _end2);
+#endif
 	tback*		tb;
 	u8*			tbp;
 	int			tbLen;
@@ -5370,7 +5376,610 @@ static score ydrop_one_sided_align
 		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
 		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
 	}
-#endif // __AVX512BW__ / __AVX2__
+#elif defined(__ARM_FEATURE_SVE2)
+	// Native ARMv9 512-bit SVE2 (32 x int16 lanes) Banded Smith-Waterman DP
+	const svbool_t   pg16         = svptrue_b16();
+	const svbool_t   pg32         = svptrue_b32();
+	const svint16_t  v_gapE       = svdup_n_s16((int16_t)gapE);
+	const svint16_t  v_gapOE      = svdup_n_s16((int16_t)gapOE);
+	const svint16_t  v_neginf     = svdup_n_s16(NEG_INF_16);
+	const svint16_t  v_zero       = svdup_n_s16(0);
+	const svuint16_t v_zero_u     = svdup_n_u16(0u);
+	const svuint16_t v_31E        = svdup_n_u16((uint16_t)(31 * gapE));
+	const svuint16_t v_32E        = svdup_n_u16((uint16_t)(32 * gapE));
+	const svint16_t  v_cFromD_all = svdup_n_s16((int16_t)(cFromD | iExtend | dExtend));
+	const svint16_t  v_cFromI_all = svdup_n_s16((int16_t)(cFromI | iExtend | dExtend));
+	const svint16_t  v_dExt       = svdup_n_s16((int16_t)dExtend);
+	const svint16_t  v_iExt       = svdup_n_s16((int16_t)iExtend);
+	const svint16_t  v_cFromI_s16 = svdup_n_s16((int16_t)cFromI);
+	const svuint16_t v_lanes      = svindex_u16(0u, 1u);
+
+	uint16_t kE_u_arr[32]         __attribute__((aligned(64)));
+	int16_t  kE_s_arr[32]         __attribute__((aligned(64)));
+	uint16_t km1E_arr[32]         __attribute__((aligned(64)));
+	uint16_t kp1E_arr[32]         __attribute__((aligned(64)));
+	uint16_t bias_oe_kE_arr[32]   __attribute__((aligned(64)));
+	for (int k = 0; k < 32; k++) {
+		kE_u_arr[k]       = (uint16_t)(k * gapE);
+		kE_s_arr[k]       = (int16_t)(k * gapE);
+		km1E_arr[k]       = (uint16_t)(k > 0 ? (k - 1) * gapE : 0);
+		kp1E_arr[k]       = (uint16_t)((k + 1) * gapE);
+		bias_oe_kE_arr[k] = (uint16_t)(32768u - (uint32_t)gapOE + (uint32_t)(k * gapE));
+	}
+	const svuint16_t v_kE_u       = svld1_u16(pg16, kE_u_arr);
+	const svint16_t  v_kE_s       = svld1_s16(pg16, kE_s_arr);
+	const svuint16_t v_km1_E      = svld1_u16(pg16, km1E_arr);
+	const svuint16_t v_kp1_E      = svld1_u16(pg16, kp1E_arr);
+	const svuint16_t v_bias_oe_kE = svld1_u16(pg16, bias_oe_kE_arr);
+
+	end1 = end2 = 0;
+	bestScore = 0;
+	boundaryScore = negInf;
+	endIsBoundary = false;
+
+	for (row = 1; row <= M; row++) {
+		prevLY = LY;
+		prevRY = RY;
+		if (track_env) {
+			env_max_row = row;
+			int64_t d_hi0 = (int64_t)row - (int64_t)LY;
+			if (d_hi0 > env_max_reld) env_max_reld = d_hi0;
+		}
+
+		if (__builtin_expect(bestRel > 18000, 0)) {
+			int32_t delta = bestRel - 10000;
+			svint16_t v_delta = svdup_n_s16((int16_t)delta);
+			u32 pw = prevRY - prevLY;
+			u32 k = 0;
+			for (; k + 32u <= pw; k += 32u) {
+				svst1_s16(pg16, prevCC + k, svqsub_s16(svld1_s16(pg16, prevCC + k), v_delta));
+				svst1_s16(pg16, prevDD + k, svqsub_s16(svld1_s16(pg16, prevDD + k), v_delta));
+			}
+			for (; k < pw; k++) {
+				prevCC[k] = clamp16((int32_t)prevCC[k] - delta);
+				prevDD[k] = clamp16((int32_t)prevDD[k] - delta);
+			}
+			baseScore += delta;
+			bestRel   -= delta;
+		}
+
+		if (__builtin_expect(leftSeg != NULL || rightSeg != NULL, 0)) {
+			update_LR_bounds(reversed,
+			                 &rightSeg, &leftSeg, &rightAlign, &leftAlign,
+			                 row, anchor1, anchor2, &L, &R, &LY, &RY);
+			if (RY < LY) RY = LY;
+			if (track_env) {
+				if (RY > env_max_ry) env_max_ry = RY;
+				int64_t d_lo = (int64_t)row - (int64_t)RY;
+				int64_t d_hi = (int64_t)row - (int64_t)LY;
+				if (d_lo < env_min_reld) env_min_reld = d_lo;
+				if (d_hi > env_max_reld) env_max_reld = d_hi;
+			}
+		}
+
+		u32 maskNeed = (RY >= prevLY) ? (RY - prevLY + 2u) : 2u;
+		tbNeeded = (int)(RY - LY) + yDropTail;
+		u32 bufNeed = (u32)tbNeeded > maskNeed ? (u32)tbNeeded : maskNeed;
+		if (__builtin_expect(bufNeed + 128u > dpBuf->cap, 0)) {
+			int curIs1 = (curCC == dpBuf->cc1);
+			soa16_ensure(dpBuf, bufNeed);
+			if (curIs1) { prevCC = dpBuf->cc0; prevDD = dpBuf->dd0; curCC = dpBuf->cc1; curDD = dpBuf->dd1; }
+			else        { prevCC = dpBuf->cc1; prevDD = dpBuf->dd1; curCC = dpBuf->cc0; curDD = dpBuf->dd0; }
+		}
+
+		u32 maskTag = 0;
+		if (__builtin_expect(active != NULL || alignList != NULL, 0)) {
+			dpBuf->tag32++;
+			if (__builtin_expect(dpBuf->tag32 == 0, 0)) {
+				memset(dpBuf->mask, 0, (size_t)dpBuf->cap * sizeof(u32));
+				dpBuf->tag32 = 1;
+			}
+			maskTag = dpBuf->tag32;
+			update_active_segs(reversed, &active, &alignList, dpBuf->mask - prevLY, maskTag,
+			                   row, anchor1, anchor2, LY, RY);
+		}
+
+		if (__builtin_expect(row + 1u > local_tbRowLen, 0)) {
+			tbrow_needed(row + 1u);
+			local_tbRow    = tbRow;
+			local_tbRowLen = tbRowLen;
+		}
+		if (__builtin_expect((tbp - tb->space) + tbNeeded >= tbLen, 0)) {
+			if (track_env) {
+				tls_spec_truncated = 1;
+				goto dp_finished;
+			}
+			if (gapped_extend_inhibitTruncationReport)
+				goto dp_finished;
+			if (!reversed)
+				fprintf(stderr, "truncating alignment ending at (" unsposCommaFmt ");",
+				        end1 + anchor1 + 1, end2 + anchor2 + 1);
+			else
+				fprintf(stderr, "truncating alignment starting at (" unsposCommaFmt ");",
+				        anchor1 + 2 - end1, anchor2 + 2 - end2);
+			fprintf(stderr, "  anchor at (" unsposCommaFmt ")\n", anchor1, anchor2);
+			if (!haveReportedTruncation) {
+				haveReportedTruncation = true;
+				fprintf(stderr, "truncation can be reduced by using --allocate:traceback to increase traceback memory\n");
+			}
+			goto dp_finished;
+		}
+		local_tbRow[row] = (u32)((tbp - tb->space) - LY);
+
+		u8 aCh = A[row];
+		sub = allSub[aCh];
+		unspos colEnd = (RY <= N + 1) ? RY : (N + 1);
+		col = LY;
+		npCol = col;
+		int32_t i_cur = (int32_t)NEG_INF_16;
+		int32_t c_cur = (int32_t)NEG_INF_16;
+		u32 q = 0;
+		const u32* dpMask = dpBuf->mask;
+		const int has_active = (active != NULL);
+
+		if (__builtin_expect(trimToPeak && (colEnd > col), 1)) {
+			const svint16_t v_sub_row = svld1_s16(pg16, tls_sub32[aCh]);
+			// --- Phase A: 512-bit SVE2 left-peeling ---
+			if (!has_active) {
+				int32_t thresh0 = bestRel - yDrop;
+				u32 p0 = col - prevLY;
+				if ((int32_t)prevDD[p0] < thresh0) {
+					c_cur = clamp16((int32_t)prevCC[p0] + sub[B[col + 1]]);
+					LY++;
+					*(tbp++) = 0;
+					col++;
+					int found_surv = 0;
+					const svint16_t v_th0 = svdup_n_s16((int16_t)thresh0);
+					while (col + 32u <= colEnd) {
+						u32 pk = col - prevLY;
+						svint16_t  vpcc = svld1_s16(pg16, prevCC + pk - 1);
+						svuint16_t vb   = svld1ub_u16(pg16, B + col);
+						svint16_t  vcd  = svqadd_s16(vpcc, svtbl_s16(v_sub_row, svand_n_u16_x(pg16, vb, 31u)));
+						svint16_t  vd   = svld1_s16(pg16, prevDD + pk);
+						svbool_t   ps   = svcmpge_s16(pg16, svmax_s16_x(pg16, vcd, vd), v_th0);
+						if (!svptest_any(pg16, ps)) {
+							svst1b_s16(pg16, (int8_t *)tbp, v_zero);
+							LY += 32u; tbp += 32u; col += 32u;
+							if (col < colEnd)
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+						} else {
+							u32 sk = (u32)svcntp_b16(pg16, svbrkb_b_z(pg16, ps));
+							if (sk > 0u) {
+								svst1b_s16(svwhilelt_b16(0u, sk), (int8_t *)tbp, v_zero);
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+							}
+							found_surv = 1;
+							break;
+						}
+					}
+					if (!found_surv && col < colEnd) {
+						u32 rem0 = colEnd - col;
+						svbool_t prm = svwhilelt_b16(0u, rem0);
+						u32 pk = col - prevLY;
+						svint16_t  vpcc = svld1_s16(prm, prevCC + pk - 1);
+						svuint16_t vb   = svld1ub_u16(prm, B + col);
+						svint16_t  vcd  = svqadd_s16(vpcc, svtbl_s16(v_sub_row, svand_n_u16_x(prm, vb, 31u)));
+						svint16_t  vd   = svsel_s16(prm, svld1_s16(prm, prevDD + pk), v_neginf);
+						svbool_t   ps   = svcmpge_s16(prm, svmax_s16_x(prm, vcd, vd), v_th0);
+						if (!svptest_any(prm, ps)) {
+							svst1b_s16(prm, (int8_t *)tbp, v_zero);
+							LY += rem0; tbp += rem0; col += rem0;
+						} else {
+							u32 sk = (u32)svcntp_b16(prm, svbrkb_b_z(prm, ps));
+							if (sk > 0u) {
+								svst1b_s16(svwhilelt_b16(0u, sk), (int8_t *)tbp, v_zero);
+								LY += sk; tbp += sk; col += sk;
+								c_cur = clamp16((int32_t)prevCC[col - prevLY - 1u] + sub[B[col]]);
+							}
+						}
+					}
+				}
+			}
+			while (col < colEnd) {
+				u32 p = col - prevLY;
+				int32_t d = (int32_t)prevDD[p];
+				int32_t c = c_cur;
+				int32_t thresh = bestRel - yDrop;
+
+				if (has_active && dpMask[p] == maskTag) {
+					c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+					LY++;
+					*(tbp++) = 0;
+					col++;
+					continue;
+				}
+				if ((d > c) || (i_cur > c)) {
+					if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
+					else            { c = i_cur; link = cFromI | iExtend | dExtend; }
+					if (c < thresh) {
+						c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+						LY++;
+						*(tbp++) = 0;
+						col++;
+						continue;
+					}
+					i_cur = clamp16(i_cur - gapE);
+					curDD[0] = clamp16(d - gapE);
+				} else {
+					if (c < thresh) {
+						c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+						LY++;
+						*(tbp++) = 0;
+						col++;
+						continue;
+					}
+					if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = false; }
+					int32_t cOpen = c - gapOE;
+					d = clamp16(d - gapE);
+					if (cOpen > d) { curDD[0] = clamp16(cOpen); link = cFromC; }
+					else           { curDD[0] = (int16_t)d;     link = cFromC | dExtend; }
+					i_cur = clamp16(i_cur - gapE);
+					if (cOpen > i_cur) i_cur = clamp16(cOpen);
+					else               link |= iExtend;
+				}
+				npCol = col;
+				curCC[0] = (int16_t)c;
+				c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+				*(tbp++) = link;
+				q = 1;
+				col++;
+				break;
+			}
+
+			// --- Phase B + C: 32-lane ARMv9 512-bit SVE2 Kogge-Stone Banded DP ---
+			if (col < colEnd && col > prevLY) {
+				const svuint32_t v_mtag = svdup_n_u32(maskTag);
+				svint16_t  v_best   = svdup_n_s16((int16_t)bestRel);
+				svint16_t  v_thresh = svdup_n_s16((int16_t)(bestRel - yDrop));
+				svuint16_t v_iin_u  = svdup_n_u16(to_biased_u16(i_cur));
+
+				while (col + 32u <= colEnd) {
+					u32 p = col - prevLY;
+
+					if (__builtin_expect(has_active, 0)) {
+						svbool_t m0 = svcmpeq_u32(pg32, svld1_u32(pg32, dpMask + p),       v_mtag);
+						svbool_t m1 = svcmpeq_u32(pg32, svld1_u32(pg32, dpMask + p + 16u), v_mtag);
+						if (__builtin_expect(svptest_any(pg32, svorr_b_z(pg32, m0, m1)), 0)) {
+							i_cur = from_biased_u16(svlastb_u16(pg16, v_iin_u));
+							i_cur = dp_scalar_block_fallback(
+								prevCC, prevDD, curCC + q, curDD + q,
+								dpMask, maskTag, 1, B, sub, tbp,
+								col, prevLY, 32u, gapE, gapOE, yDrop,
+								baseScore, &bestRel, &bestScore,
+								row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+							q += 32u; tbp += 32u; col += 32u;
+							v_best   = svdup_n_s16((int16_t)bestRel);
+							v_thresh = svdup_n_s16((int16_t)(bestRel - yDrop));
+							v_iin_u  = svdup_n_u16(to_biased_u16(i_cur));
+							continue;
+						}
+					}
+
+					// 1. Diagonal scores + prevDD
+					svint16_t  v_pcc = svld1_s16(pg16, prevCC + p - 1);
+					svuint16_t v_b   = svld1ub_u16(pg16, B + col);
+					svint16_t  v_sub = svtbl_s16(v_sub_row, svand_n_u16_x(pg16, v_b, 31u));
+					svint16_t  v_cd  = svqadd_s16(v_pcc, v_sub);
+					svint16_t  v_d   = svld1_s16(pg16, prevDD + p);
+
+					// 2. Unbroken biased-uint16 5-step SVE2 Kogge-Stone (pure svext + svmax!)
+					svbool_t   p_cand = svand_b_z(pg16, svcmpge_s16(pg16, v_cd, v_d), svcmpge_s16(pg16, v_cd, v_thresh));
+					svuint16_t v_u0   = svadd_u16_z(p_cand, svreinterpret_u16_s16(v_cd), v_bias_oe_kE);
+					svuint16_t v_u    = svmax_u16_x(pg16, v_u0, svext_u16(v_zero_u, v_u0, 31));
+					v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 30));
+					v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 28));
+					v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 24));
+					v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 16));
+
+					// 3. Combine with incoming v_iin_u
+					svuint16_t v_u_prev     = svext_u16(v_zero_u, v_u, 31);
+					svuint16_t v_i_u        = svmax_u16_x(pg16, svqsub_u16(v_u_prev, v_km1_E), svqsub_u16(v_iin_u, v_kE_u));
+					svint16_t  v_i          = svadd_s16_x(pg16, svreinterpret_s16_u16(v_i_u), v_neginf);
+					svuint16_t v_u31        = svdup_n_u16(svlastb_u16(pg16, v_u));
+					svuint16_t v_iin_u_next = svmax_u16_x(pg16, svqsub_u16(v_u31, v_31E), svqsub_u16(v_iin_u, v_32E));
+
+					svint16_t  v_di     = svmax_s16_x(pg16, v_d, v_i);
+					svint16_t  v_c      = svmax_s16_x(pg16, v_cd, v_di);
+					svbool_t   p_best   = svcmpge_s16(pg16, v_cd, v_best);
+					svbool_t   p_pruned = svcmplt_s16(pg16, v_c, v_thresh);
+					int any_best   = svptest_any(pg16, p_best);
+					int any_pruned = svptest_any(pg16, p_pruned);
+
+					if (__builtin_expect(!any_best && !any_pruned, 1)) {
+						// FAST PATH (~93% of all blocks)
+						svbool_t  p_gap   = svcmpgt_s16(pg16, v_di, v_cd);
+						svbool_t  p_dgei  = svcmpge_s16(pg16, v_d, v_i);
+						svint16_t v_copen = svqsub_s16(v_cd, v_gapOE);
+						svint16_t v_dmE   = svqsub_s16(v_d, v_gapE);
+						svint16_t v_imE   = svqsub_s16(v_i, v_gapE);
+						svbool_t  p_dext  = svcmpge_s16(pg16, v_dmE, v_copen);
+						svbool_t  p_iext  = svcmpge_s16(pg16, v_imE, v_copen);
+						svint16_t v_dd_B  = svmax_s16_x(pg16, v_copen, v_dmE);
+						svint16_t v_lnk_B = svorr_s16_x(pg16, svsel_s16(p_dext, v_dExt, v_zero),
+						                                      svsel_s16(p_iext, v_iExt, v_zero));
+						svint16_t v_lnk_A = svsel_s16(p_dgei, v_cFromD_all, v_cFromI_all);
+
+						svst1_s16(pg16, curCC + q, v_c);
+						svst1_s16(pg16, curDD + q, svsel_s16(p_gap, v_dmE, v_dd_B));
+						svst1b_s16(pg16, (int8_t *)tbp, svsel_s16(p_gap, v_lnk_A, v_lnk_B));
+
+						v_iin_u = v_iin_u_next;
+						npCol = col + 31u;
+						q += 32u; tbp += 32u; col += 32u;
+						continue;
+					}
+
+					if (!any_best) {
+						svbool_t p_surv = svnot_b_z(pg16, p_pruned);
+						if (!svptest_any(pg16, p_surv)) {
+							// All 32 cells pruned
+							svst1_s16(pg16, curCC + q, v_neginf);
+							svst1_s16(pg16, curDD + q, v_neginf);
+							svst1b_s16(pg16, (int8_t *)tbp, v_zero);
+							v_iin_u = v_zero_u;
+							q += 32u; tbp += 32u; col += 32u;
+							continue;
+						}
+						svbool_t p_pref = svbrkb_b_z(pg16, p_pruned);
+						if (!svptest_any(pg16, svbic_b_z(pg16, p_surv, p_pref))) {
+							// Contiguous surviving prefix [0..k-1] followed by pruned [k..31] (band right edge!)
+							svbool_t  p_gap   = svcmpgt_s16(pg16, v_di, v_cd);
+							svbool_t  p_dgei  = svcmpge_s16(pg16, v_d, v_i);
+							svint16_t v_copen = svqsub_s16(v_cd, v_gapOE);
+							svint16_t v_dmE   = svqsub_s16(v_d, v_gapE);
+							svint16_t v_imE   = svqsub_s16(v_i, v_gapE);
+							svbool_t  p_dext  = svcmpge_s16(pg16, v_dmE, v_copen);
+							svbool_t  p_iext  = svcmpge_s16(pg16, v_imE, v_copen);
+							svint16_t v_dd_B  = svmax_s16_x(pg16, v_copen, v_dmE);
+							svint16_t v_lnk_B = svorr_s16_x(pg16, svsel_s16(p_dext, v_dExt, v_zero),
+							                                      svsel_s16(p_iext, v_iExt, v_zero));
+							svint16_t v_lnk_A = svsel_s16(p_dgei, v_cFromD_all, v_cFromI_all);
+							svint16_t v_dd_o  = svsel_s16(p_gap, v_dmE, v_dd_B);
+							svint16_t v_lnk_o = svsel_s16(p_gap, v_lnk_A, v_lnk_B);
+
+							svst1_s16(pg16, curCC + q, svsel_s16(p_pref, v_c, v_neginf));
+							svst1_s16(pg16, curDD + q, svsel_s16(p_pref, v_dd_o, v_neginf));
+							svst1b_s16(pg16, (int8_t *)tbp, svsel_s16(p_pref, v_lnk_o, v_zero));
+
+							v_iin_u = v_zero_u;
+							npCol = col + (u32)svcntp_b16(pg16, p_pref) - 1u;
+							q += 32u; tbp += 32u; col += 32u;
+							continue;
+						}
+					} else if (!any_pruned) {
+						// Peak update with no pruning under old thresh -> check if still zero pruning under new bestRel
+						svbool_t p_gap = svcmpgt_s16(pg16, v_di, v_cd);
+						svbool_t p_upd = svand_b_z(pg16, svnot_b_z(pg16, p_gap), p_best);
+						int ok_vec = 1;
+						int32_t new_best = bestRel;
+						int has_upd = svptest_any(pg16, p_upd);
+						if (has_upd) {
+							new_best = (int32_t)svmaxv_s16(p_upd, v_cd);
+							if (svptest_any(pg16, svcmplt_n_s16(pg16, v_c, (int16_t)(new_best - yDrop))))
+								ok_vec = 0;
+						}
+						if (__builtin_expect(ok_vec, 1)) {
+							if (has_upd) {
+								svbool_t p_eq = svand_b_z(pg16, p_upd, svcmpeq_n_s16(pg16, v_cd, (int16_t)new_best));
+								bestRel       = new_best;
+								bestScore     = baseScore + new_best;
+								end1          = row;
+								end2          = col + (unspos)svlastb_u16(p_eq, v_lanes);
+								endIsBoundary = false;
+								v_best        = svdup_n_s16((int16_t)new_best);
+								v_thresh      = svdup_n_s16((int16_t)(new_best - yDrop));
+							}
+							svbool_t  p_dgei  = svcmpge_s16(pg16, v_d, v_i);
+							svint16_t v_copen = svqsub_s16(v_cd, v_gapOE);
+							svint16_t v_dmE   = svqsub_s16(v_d, v_gapE);
+							svint16_t v_imE   = svqsub_s16(v_i, v_gapE);
+							svbool_t  p_dext  = svcmpge_s16(pg16, v_dmE, v_copen);
+							svbool_t  p_iext  = svcmpge_s16(pg16, v_imE, v_copen);
+							svint16_t v_dd_B  = svmax_s16_x(pg16, v_copen, v_dmE);
+							svint16_t v_lnk_B = svorr_s16_x(pg16, svsel_s16(p_dext, v_dExt, v_zero),
+							                                      svsel_s16(p_iext, v_iExt, v_zero));
+							svint16_t v_lnk_A = svsel_s16(p_dgei, v_cFromD_all, v_cFromI_all);
+
+							svst1_s16(pg16, curCC + q, v_c);
+							svst1_s16(pg16, curDD + q, svsel_s16(p_gap, v_dmE, v_dd_B));
+							svst1b_s16(pg16, (int8_t *)tbp, svsel_s16(p_gap, v_lnk_A, v_lnk_B));
+
+							v_iin_u = v_iin_u_next;
+							npCol = col + 31u;
+							q += 32u; tbp += 32u; col += 32u;
+							continue;
+						}
+					}
+
+					// Cold fallback (<0.5%: non-contiguous holes or simultaneous best+prune)
+					i_cur = from_biased_u16(svlastb_u16(pg16, v_iin_u));
+					i_cur = dp_scalar_block_fallback(
+						prevCC, prevDD, curCC + q, curDD + q,
+						dpMask, maskTag, 0, B, sub, tbp,
+						col, prevLY, 32u, gapE, gapOE, yDrop,
+						baseScore, &bestRel, &bestScore,
+						row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+					q += 32u; tbp += 32u; col += 32u;
+					v_best   = svdup_n_s16((int16_t)bestRel);
+					v_thresh = svdup_n_s16((int16_t)(bestRel - yDrop));
+					v_iin_u  = svdup_n_u16(to_biased_u16(i_cur));
+				}
+
+				// --- Phase C: Predicated SVE2 tail (1..31 columns) ---
+				u32 rem = colEnd - col;
+				i_cur = from_biased_u16(svlastb_u16(pg16, v_iin_u));
+				if (rem > 0u) {
+					int handled = 0;
+					if (__builtin_expect(!has_active, 1)) {
+						u32 p = col - prevLY;
+						svbool_t prm = svwhilelt_b16(0u, rem);
+						svint16_t  v_pcc = svld1_s16(prm, prevCC + p - 1);
+						svuint16_t v_b   = svld1ub_u16(prm, B + col);
+						svint16_t  v_sub = svtbl_s16(v_sub_row, svand_n_u16_x(prm, v_b, 31u));
+						svint16_t  v_cd  = svqadd_s16(v_pcc, v_sub);
+						svint16_t  v_d   = svsel_s16(prm, svld1_s16(prm, prevDD + p), v_neginf);
+
+						svbool_t   p_cand = svand_b_z(prm, svcmpge_s16(prm, v_cd, v_d), svcmpge_s16(prm, v_cd, v_thresh));
+						svuint16_t v_u0   = svadd_u16_z(p_cand, svreinterpret_u16_s16(v_cd), v_bias_oe_kE);
+						svuint16_t v_u    = svmax_u16_x(pg16, v_u0, svext_u16(v_zero_u, v_u0, 31));
+						v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 30));
+						v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 28));
+						v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 24));
+						v_u = svmax_u16_x(pg16, v_u, svext_u16(v_zero_u, v_u, 16));
+
+						svuint16_t v_u_prev = svext_u16(v_zero_u, v_u, 31);
+						svuint16_t v_i_u    = svmax_u16_x(pg16, svqsub_u16(v_u_prev, v_km1_E), svqsub_u16(v_iin_u, v_kE_u));
+						svint16_t  v_i      = svadd_s16_x(pg16, svreinterpret_s16_u16(v_i_u), v_neginf);
+						svint16_t  v_di     = svmax_s16_x(prm, v_d, v_i);
+						svint16_t  v_c      = svmax_s16_x(prm, v_cd, v_di);
+
+						if (!svptest_any(prm, svcmpge_s16(prm, v_cd, v_best)) &&
+						    !svptest_any(prm, svcmplt_s16(prm, v_c, v_thresh))) {
+							svbool_t  p_gap   = svcmpgt_s16(prm, v_di, v_cd);
+							svbool_t  p_dgei  = svcmpge_s16(prm, v_d, v_i);
+							svint16_t v_copen = svqsub_s16(v_cd, v_gapOE);
+							svint16_t v_dmE   = svqsub_s16(v_d, v_gapE);
+							svint16_t v_imE   = svqsub_s16(v_i, v_gapE);
+							svbool_t  p_dext  = svcmpge_s16(prm, v_dmE, v_copen);
+							svbool_t  p_iext  = svcmpge_s16(prm, v_imE, v_copen);
+							svint16_t v_dd_B  = svmax_s16_x(prm, v_copen, v_dmE);
+							svint16_t v_lnk_B = svorr_s16_x(prm, svsel_s16(p_dext, v_dExt, v_zero),
+							                                     svsel_s16(p_iext, v_iExt, v_zero));
+							svint16_t v_lnk_A = svsel_s16(p_dgei, v_cFromD_all, v_cFromI_all);
+
+							svst1_s16(prm, curCC + q, v_c);
+							svst1_s16(prm, curDD + q, svsel_s16(p_gap, v_dmE, v_dd_B));
+							svst1b_s16(prm, (int8_t *)tbp, svsel_s16(p_gap, v_lnk_A, v_lnk_B));
+
+							svuint16_t v_i_exit = svmax_u16_x(pg16, svqsub_u16(v_u, v_kE_u), svqsub_u16(v_iin_u, v_kp1_E));
+							i_cur = from_biased_u16(svlastb_u16(prm, v_i_exit));
+							npCol = col + rem - 1u;
+							q += rem; tbp += rem; col += rem;
+							handled = 1;
+						}
+					}
+					if (!handled) {
+						i_cur = dp_scalar_block_fallback(
+							prevCC, prevDD, curCC + q, curDD + q,
+							dpMask, maskTag, has_active, B, sub, tbp,
+							col, prevLY, rem, gapE, gapOE, yDrop,
+							baseScore, &bestRel, &bestScore,
+							row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+						q += rem; tbp += rem; col += rem;
+					}
+				}
+			}
+			if (__builtin_expect(col < colEnd, 0)) {
+				i_cur = dp_scalar_block_fallback(
+					prevCC, prevDD, curCC + q, curDD + q,
+					dpMask, maskTag, has_active, B, sub, tbp,
+					col, prevLY, colEnd - col, gapE, gapOE, yDrop,
+					baseScore, &bestRel, &bestScore,
+					row, &end1, &end2, &endIsBoundary, &npCol, i_cur);
+				u32 adv = colEnd - col;
+				q += adv; tbp += adv; col = colEnd;
+			}
+		} else {
+			for (; col < colEnd; col++) {
+				u32 p = col - prevLY;
+				int32_t d = (int32_t)prevDD[p];
+				int32_t c = c_cur;
+				int32_t thresh = bestRel - yDrop;
+
+				if (has_active && dpMask[p] == maskTag) {
+					c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+					if (col == LY) LY++;
+					else { i_cur = (int32_t)NEG_INF_16; curDD[q] = curCC[q] = NEG_INF_16; q++; }
+					*(tbp++) = 0;
+					continue;
+				}
+				if ((d > c) || (i_cur > c)) {
+					if (d >= i_cur) { c = d; link = cFromD | iExtend | dExtend; }
+					else            { c = i_cur; link = cFromI | iExtend | dExtend; }
+					if (c < thresh) {
+						c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+						if (col == LY) LY++;
+						else { i_cur = (int32_t)NEG_INF_16; curDD[q] = curCC[q] = NEG_INF_16; q++; }
+						*(tbp++) = 0;
+						continue;
+					}
+					i_cur = clamp16(i_cur - gapE);
+					curDD[q] = clamp16(d - gapE);
+				} else {
+					if (c < thresh) {
+						c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+						if (col == LY) LY++;
+						else { i_cur = (int32_t)NEG_INF_16; curDD[q] = curCC[q] = NEG_INF_16; q++; }
+						*(tbp++) = 0;
+						continue;
+					}
+					if (c >= bestRel) { bestRel = c; bestScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = false; }
+					if ((!trimToPeak) && (baseScore + c >= boundaryScore) && ((row == M) || (col == N))) {
+						boundaryScore = baseScore + c; end1 = row; end2 = col; endIsBoundary = true;
+					}
+					int32_t cOpen = c - gapOE;
+					d = clamp16(d - gapE);
+					if (cOpen > d) { curDD[q] = clamp16(cOpen); link = cFromC; }
+					else           { curDD[q] = (int16_t)d;     link = cFromC | dExtend; }
+					i_cur = clamp16(i_cur - gapE);
+					if (cOpen > i_cur) i_cur = clamp16(cOpen);
+					else               link |= iExtend;
+				}
+				npCol = col;
+				curCC[q] = (int16_t)c;
+				q++;
+				c_cur = clamp16((int32_t)prevCC[p] + sub[B[col + 1]]);
+				*(tbp++) = link;
+			}
+		}
+
+		if (LY >= RY || LY >= colEnd)
+			goto dp_finished;
+
+		NN = ((rightSeg != NULL) && (R > 0)) ? (R - 1) : ((sgnpos)N);
+		if (RY > npCol + 1) {
+			RY = npCol + 1;
+			q = RY - LY;
+		} else {
+			int32_t thresh = bestRel - yDrop;
+			if (gapE > 0) {
+				while ((i_cur - 31 * gapE >= thresh) && (((sgnpos)(RY + 31u)) <= NN)) {
+					svint16_t vc = svqsub_s16(svdup_n_s16((int16_t)i_cur), v_kE_s);
+					svst1_s16(pg16, curCC + q, vc);
+					svst1_s16(pg16, curDD + q, svqsub_s16(vc, v_gapOE));
+					svst1b_s16(pg16, (int8_t *)tbp, v_cFromI_s16);
+					q += 32u; tbp += 32u; RY += 32u;
+					i_cur = clamp16(i_cur - 32 * gapE);
+				}
+			}
+			while ((i_cur >= thresh) && (((sgnpos)RY) <= NN)) {
+				curCC[q] = (int16_t)i_cur;
+				curDD[q] = clamp16(i_cur - gapOE);
+				q++;
+				i_cur = clamp16(i_cur - gapE);
+				*(tbp++) = cFromI;
+				RY++;
+			}
+		}
+
+		if (((sgnpos)RY) <= NN) {
+			curCC[q] = NEG_INF_16;
+			curDD[q] = NEG_INF_16;
+			RY++;
+		}
+		if (track_env) {
+			if (RY > env_max_ry) env_max_ry = RY;
+			int64_t d_lo = (int64_t)row - (int64_t)RY;
+			int64_t d_hi = (int64_t)row - (int64_t)LY;
+			if (d_lo < env_min_reld) env_min_reld = d_lo;
+			if (d_hi > env_max_reld) env_max_reld = d_hi;
+		}
+
+		int16_t* tmpCC = prevCC; prevCC = curCC; curCC = tmpCC;
+		int16_t* tmpDD = prevDD; prevDD = curDD; curDD = tmpDD;
+	}
+#endif // __AVX512BW__ / __AVX2__ / __ARM_FEATURE_SVE2
 
 dp_finished:
 	if (track_env) {
