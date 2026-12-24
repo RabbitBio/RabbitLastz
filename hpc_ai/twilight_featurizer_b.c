@@ -18,11 +18,12 @@ static inline uint8_t twi_b_base(uint8_t c, int *is_low) {
     }
 }
 
-uint32_t twilight_extract_seq4_u8_range(
+uint32_t twilight_extract_seq4_u8_range_ex(
     const uint8_t *seq,
     uint32_t       seq_len,
     uint32_t       u_beg,
     uint32_t       u_cnt,
+    int            ignore_softmask,
     uint8_t       *out_x4,
     uint8_t       *out_rep16
 ) {
@@ -46,7 +47,7 @@ uint32_t twilight_extract_seq4_u8_range(
                 int low = 0;
                 uint8_t b = twi_b_base(seq[idx], &low);
                 if (b < 4u) {
-                    dst[(r << 2) | b] = low ? 48u : 96u;
+                    dst[(r << 2) | b] = (!ignore_softmask && low) ? 48u : 96u;
                 }
             }
         }
@@ -61,7 +62,7 @@ uint32_t twilight_extract_seq4_u8_range(
                 uint8_t b2 = twi_b_base(seq[i0 + 2], &l2);
                 if (b0 < 4u && b1 < 4u && b2 < 4u) {
                     uint8_t cls = (uint8_t)((b0 << 3) | (b1 << 1) | (b2 & 1u));
-                    uint32_t add = (l0 | l1 | l2) ? 16u : 32u;
+                    uint32_t add = (!ignore_softmask && (l0 | l1 | l2)) ? 16u : 32u;
                     uint32_t cur = (uint32_t)dst[32u + cls] + add;
                     dst[32u + cls] = (uint8_t)(cur > 127u ? 127u : cur);
                 }
@@ -109,7 +110,9 @@ uint32_t twilight_extract_seq4_u8_range(
         // Low dinucleotide entropy (< 2.6 bits out of 4.0) or softmasking or N-runs -> penalty in [0..127]
         double pen = 0.0;
         if (n_tot > 0u) {
-            pen += 80.0 * ((double)n_low / (double)n_tot);
+            if (!ignore_softmask) {
+                pen += 80.0 * ((double)n_low / (double)n_tot);
+            }
             pen += 127.0 * ((double)n_n / (double)n_tot);
         }
         if (ent < 2.6) {
@@ -120,6 +123,17 @@ uint32_t twilight_extract_seq4_u8_range(
     }
 
     return u_cnt;
+}
+
+uint32_t twilight_extract_seq4_u8_range(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
+    uint8_t       *out_x4,
+    uint8_t       *out_rep16
+) {
+    return twilight_extract_seq4_u8_range_ex(seq, seq_len, u_beg, u_cnt, 0, out_x4, out_rep16);
 }
 
 uint32_t twilight_extract_seq4_u8(

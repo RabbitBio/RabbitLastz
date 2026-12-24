@@ -18,6 +18,11 @@ typedef struct {
 
 int32_t twilight_engine_b_default_corridor_thresh(void);
 
+// Control whether Engine B local range encoding bypasses lowercase soft-mask penalties
+// (beneficial inside 3-anchor collinear gaps in Cactus where Red over-masks High-GC avian exons).
+void twilight_engine_b_set_ignore_softmask(int ignore);
+int  twilight_engine_b_get_ignore_softmask(void);
+
 // Encode a Target DNA sequence `seq[0..seq_len-1]` into `n16 = seq_len / 16` L2-resident
 // `uint8 [0..127]` embeddings `out_et_u8 [n16 * 128]` (8.00 MB per 1 Mbp) and 1D self-energy
 // bias `out_bt_s32 [n16]`. Returns `n16`.

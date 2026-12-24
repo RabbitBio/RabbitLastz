@@ -1,0 +1,844 @@
+{
+  "hardware": "Local WSL: AMD Ryzen 9 7950X3D (32T AVX-512 VNNI), 30 GiB RAM, Progressive Cactus v4.0.0 Mode 1A engine (rabbit-cactus)",
+  "holdout_microchromosomes": [
+    "chr15",
+    "chr19",
+    "chr21",
+    "chr23",
+    "chr24"
+  ],
+  "refseq_annotation": "GCF_000002315.6_GRCg6a (16,547 CDS exons, 1,097 High-GC>=70% exons, 42.87 Mbp)",
+  "exp1_2sp_galGal6_taeGut2": {
+    "bit_exact_hal_maf_off_vs_orig": true,
+    "caf_only_baseline": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/nobar_base/galGal6.maf.gz",
+      "total_ref_blocks": 107949,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 13542183,
+          "aligned_cds_bp": 1614641,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 10667,
+          "cds_recall_ge50pct": 64.4649,
+          "cds_exons_ge80pct": 10063,
+          "cds_recall_ge80pct": 60.8146,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 184,
+          "high_gc70_recall_ge50pct": 16.773
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 13535978,
+        "aligned_cds_bp": 1608935,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 10635,
+        "cds_recall_ge50pct": 64.2715,
+        "cds_exons_ge80pct": 10037,
+        "cds_recall_ge80pct": 60.6575,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 182,
+        "high_gc70_recall_ge50pct": 16.5907
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 8806,
+        "xchr_aligned_cds_bp": 7783,
+        "xchr_block_hits": 150
+      }
+    },
+    "caf_only_engine_b_masked": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/nobar_engb/galGal6.maf.gz",
+      "total_ref_blocks": 108966,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 13615902,
+          "aligned_cds_bp": 1618336,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 10698,
+          "cds_recall_ge50pct": 64.6522,
+          "cds_exons_ge80pct": 10081,
+          "cds_recall_ge80pct": 60.9234,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 184,
+          "high_gc70_recall_ge50pct": 16.773
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 13609697,
+        "aligned_cds_bp": 1612630,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 10666,
+        "cds_recall_ge50pct": 64.4588,
+        "cds_exons_ge80pct": 10055,
+        "cds_recall_ge80pct": 60.7663,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 182,
+        "high_gc70_recall_ge50pct": 16.5907
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 8806,
+        "xchr_aligned_cds_bp": 7783,
+        "xchr_block_hits": 150
+      }
+    },
+    "caf_only_engine_b_unmask": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/nobar_engb_unmask/galGal6.maf.gz",
+      "total_ref_blocks": 125230,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 14756857,
+          "aligned_cds_bp": 1769429,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 11949,
+          "cds_recall_ge50pct": 72.2125,
+          "cds_exons_ge80pct": 11050,
+          "cds_recall_ge80pct": 66.7795,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 291,
+          "high_gc70_recall_ge50pct": 26.5269
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 14750450,
+        "aligned_cds_bp": 1763508,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 11915,
+        "cds_recall_ge50pct": 72.007,
+        "cds_exons_ge80pct": 11023,
+        "cds_recall_ge80pct": 66.6163,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 289,
+        "high_gc70_recall_ge50pct": 26.3446
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 8236,
+        "xchr_aligned_cds_bp": 7206,
+        "xchr_block_hits": 162
+      }
+    },
+    "full_cactus_baseline": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/baseline_ai_off/galGal6.maf.gz",
+      "total_ref_blocks": 77262,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 25956486,
+          "aligned_cds_bp": 1975260,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 13093,
+          "cds_recall_ge50pct": 79.1261,
+          "cds_exons_ge80pct": 12795,
+          "cds_recall_ge80pct": 77.3252,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 474,
+          "high_gc70_recall_ge50pct": 43.2088
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 25945398,
+        "aligned_cds_bp": 1967414,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 13055,
+        "cds_recall_ge50pct": 78.8965,
+        "cds_exons_ge80pct": 12759,
+        "cds_recall_ge80pct": 77.1076,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 472,
+        "high_gc70_recall_ge50pct": 43.0264
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 14562,
+        "xchr_aligned_cds_bp": 10365,
+        "xchr_block_hits": 201
+      }
+    },
+    "full_cactus_engine_b_masked": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/engine_b/galGal6.maf.gz",
+      "total_ref_blocks": 77205,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 25968159,
+          "aligned_cds_bp": 1975312,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 13094,
+          "cds_recall_ge50pct": 79.1322,
+          "cds_exons_ge80pct": 12795,
+          "cds_recall_ge80pct": 77.3252,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 476,
+          "high_gc70_recall_ge50pct": 43.3911
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 25957071,
+        "aligned_cds_bp": 1967466,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 13056,
+        "cds_recall_ge50pct": 78.9025,
+        "cds_exons_ge80pct": 12759,
+        "cds_recall_ge80pct": 77.1076,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 474,
+        "high_gc70_recall_ge50pct": 43.2088
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 14562,
+        "xchr_aligned_cds_bp": 10365,
+        "xchr_block_hits": 201
+      }
+    },
+    "full_cactus_engine_b_unmask": {
+      "maf_path": "/home/yzk/workspace/cactus-v4-local/exp1_2sp/bar_engb_unmask/galGal6.maf.gz",
+      "total_ref_blocks": 77722,
+      "galGal6_total_bp": 42871177,
+      "galGal6_total_cds_bp": 2533035,
+      "per_species": {
+        "taeGut2": {
+          "aligned_bp": 26413231,
+          "aligned_cds_bp": 2011036,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 13330,
+          "cds_recall_ge50pct": 80.5584,
+          "cds_exons_ge80pct": 13027,
+          "cds_recall_ge80pct": 78.7273,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 517,
+          "high_gc70_recall_ge50pct": 47.1285
+        }
+      },
+      "taeGut2_orthologous_only": {
+        "aligned_bp": 26402398,
+        "aligned_cds_bp": 2003010,
+        "cds_exons_total": 16547,
+        "cds_exons_ge50pct": 13291,
+        "cds_recall_ge50pct": 80.3227,
+        "cds_exons_ge80pct": 12990,
+        "cds_recall_ge80pct": 78.5037,
+        "high_gc70_total": 1097,
+        "high_gc70_ge50pct": 515,
+        "high_gc70_recall_ge50pct": 46.9462
+      },
+      "taeGut2_cross_chr_fp": {
+        "xchr_aligned_bp": 13402,
+        "xchr_aligned_cds_bp": 9670,
+        "xchr_block_hits": 213
+      }
+    }
+  },
+  "exp2_5sp_progressive_cactus": {
+    "tree": "((galGal6:0.047586,melGal5:0.046056)Anc1:0.185129,(falPer1:0.088645,(ficAlb2:0.064072,taeGut2:0.059275)Anc7:0.178442)Anc2:0.019338)Anc0;",
+    "wall_s": {
+      "baseline": {
+        "total_s": 183.62,
+        "consolidated_caf_bar_s": 144.18
+      },
+      "engine_b_masked": {
+        "total_s": 258.38,
+        "consolidated_caf_bar_s": 145.64
+      },
+      "cactus_ab_p075": {
+        "total_s": 295.27
+      },
+      "engine_b_unmask": {
+        "total_s": 235.14,
+        "consolidated_caf_bar_s": 129.85
+      },
+      "cactus_b_unmask": {
+        "total_s": 229.27,
+        "consolidated_caf_bar_s": 130.44
+      }
+    },
+    "arms": {
+      "baseline": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/baseline/galGal6.maf.gz",
+        "total_ref_blocks": 105405,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38621722,
+            "aligned_cds_bp": 2313128,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15233,
+            "cds_recall_ge50pct": 92.059,
+            "cds_exons_ge80pct": 15137,
+            "cds_recall_ge80pct": 91.4788,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 558,
+            "high_gc70_recall_ge50pct": 50.866
+          },
+          "falPer1": {
+            "aligned_bp": 34336923,
+            "aligned_cds_bp": 2249671,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14778,
+            "cds_recall_ge50pct": 89.3092,
+            "cds_exons_ge80pct": 14534,
+            "cds_recall_ge80pct": 87.8347,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 426,
+            "high_gc70_recall_ge50pct": 38.8332
+          },
+          "ficAlb2": {
+            "aligned_bp": 27919170,
+            "aligned_cds_bp": 2152537,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14258,
+            "cds_recall_ge50pct": 86.1667,
+            "cds_exons_ge80pct": 13925,
+            "cds_recall_ge80pct": 84.1542,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 432,
+            "high_gc70_recall_ge50pct": 39.3801
+          },
+          "taeGut2": {
+            "aligned_bp": 25945007,
+            "aligned_cds_bp": 1935369,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12829,
+            "cds_recall_ge50pct": 77.5307,
+            "cds_exons_ge80pct": 12557,
+            "cds_recall_ge80pct": 75.8869,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 330,
+            "high_gc70_recall_ge50pct": 30.082
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 25939029,
+          "aligned_cds_bp": 1932975,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12816,
+          "cds_recall_ge50pct": 77.4521,
+          "cds_exons_ge80pct": 12544,
+          "cds_recall_ge80pct": 75.8083,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 330,
+          "high_gc70_recall_ge50pct": 30.082
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 5978,
+          "xchr_aligned_cds_bp": 2394,
+          "xchr_block_hits": 76
+        },
+        "neoaves_union": {
+          "aligned_bp": 35023123,
+          "aligned_cds_bp": 2294008,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15079,
+          "cds_recall_ge50pct": 91.1283,
+          "cds_exons_ge80pct": 14871,
+          "cds_recall_ge80pct": 89.8713,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 527,
+          "high_gc70_recall_ge50pct": 48.0401
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24161346,
+          "aligned_cds_bp": 1870561,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12438,
+          "cds_recall_ge50pct": 75.1677,
+          "cds_exons_ge80pct": 12112,
+          "cds_recall_ge80pct": 73.1976,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 222,
+          "high_gc70_recall_ge50pct": 20.237
+        }
+      },
+      "engine_b": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/engine_b/galGal6.maf.gz",
+        "total_ref_blocks": 105391,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38622975,
+            "aligned_cds_bp": 2313240,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15232,
+            "cds_recall_ge50pct": 92.0529,
+            "cds_exons_ge80pct": 15138,
+            "cds_recall_ge80pct": 91.4849,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 557,
+            "high_gc70_recall_ge50pct": 50.7748
+          },
+          "falPer1": {
+            "aligned_bp": 34341343,
+            "aligned_cds_bp": 2249221,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14779,
+            "cds_recall_ge50pct": 89.3153,
+            "cds_exons_ge80pct": 14533,
+            "cds_recall_ge80pct": 87.8286,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 424,
+            "high_gc70_recall_ge50pct": 38.6509
+          },
+          "ficAlb2": {
+            "aligned_bp": 27918976,
+            "aligned_cds_bp": 2152545,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14259,
+            "cds_recall_ge50pct": 86.1727,
+            "cds_exons_ge80pct": 13925,
+            "cds_recall_ge80pct": 84.1542,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 432,
+            "high_gc70_recall_ge50pct": 39.3801
+          },
+          "taeGut2": {
+            "aligned_bp": 25946389,
+            "aligned_cds_bp": 1935599,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12835,
+            "cds_recall_ge50pct": 77.5669,
+            "cds_exons_ge80pct": 12560,
+            "cds_recall_ge80pct": 75.905,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 332,
+            "high_gc70_recall_ge50pct": 30.2644
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 25940443,
+          "aligned_cds_bp": 1933205,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12822,
+          "cds_recall_ge50pct": 77.4884,
+          "cds_exons_ge80pct": 12547,
+          "cds_recall_ge80pct": 75.8264,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 332,
+          "high_gc70_recall_ge50pct": 30.2644
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 5946,
+          "xchr_aligned_cds_bp": 2394,
+          "xchr_block_hits": 75
+        },
+        "neoaves_union": {
+          "aligned_bp": 35026773,
+          "aligned_cds_bp": 2293750,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15083,
+          "cds_recall_ge50pct": 91.1525,
+          "cds_exons_ge80pct": 14867,
+          "cds_recall_ge80pct": 89.8471,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 528,
+          "high_gc70_recall_ge50pct": 48.1313
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24161741,
+          "aligned_cds_bp": 1870522,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12440,
+          "cds_recall_ge50pct": 75.1798,
+          "cds_exons_ge80pct": 12117,
+          "cds_recall_ge80pct": 73.2278,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 222,
+          "high_gc70_recall_ge50pct": 20.237
+        }
+      },
+      "cactus_b": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/cactus_b/galGal6.maf.gz",
+        "total_ref_blocks": 105381,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38622994,
+            "aligned_cds_bp": 2313240,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15232,
+            "cds_recall_ge50pct": 92.0529,
+            "cds_exons_ge80pct": 15138,
+            "cds_recall_ge80pct": 91.4849,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 557,
+            "high_gc70_recall_ge50pct": 50.7748
+          },
+          "falPer1": {
+            "aligned_bp": 34342221,
+            "aligned_cds_bp": 2249284,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14778,
+            "cds_recall_ge50pct": 89.3092,
+            "cds_exons_ge80pct": 14532,
+            "cds_recall_ge80pct": 87.8226,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 424,
+            "high_gc70_recall_ge50pct": 38.6509
+          },
+          "ficAlb2": {
+            "aligned_bp": 27918544,
+            "aligned_cds_bp": 2152545,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14260,
+            "cds_recall_ge50pct": 86.1788,
+            "cds_exons_ge80pct": 13924,
+            "cds_recall_ge80pct": 84.1482,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 432,
+            "high_gc70_recall_ge50pct": 39.3801
+          },
+          "taeGut2": {
+            "aligned_bp": 25945645,
+            "aligned_cds_bp": 1935683,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12836,
+            "cds_recall_ge50pct": 77.573,
+            "cds_exons_ge80pct": 12559,
+            "cds_recall_ge80pct": 75.899,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 332,
+            "high_gc70_recall_ge50pct": 30.2644
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 25939743,
+          "aligned_cds_bp": 1933289,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12823,
+          "cds_recall_ge50pct": 77.4944,
+          "cds_exons_ge80pct": 12546,
+          "cds_recall_ge80pct": 75.8204,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 332,
+          "high_gc70_recall_ge50pct": 30.2644
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 5902,
+          "xchr_aligned_cds_bp": 2394,
+          "xchr_block_hits": 68
+        },
+        "neoaves_union": {
+          "aligned_bp": 35026373,
+          "aligned_cds_bp": 2293680,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15084,
+          "cds_recall_ge50pct": 91.1585,
+          "cds_exons_ge80pct": 14867,
+          "cds_recall_ge80pct": 89.8471,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 528,
+          "high_gc70_recall_ge50pct": 48.1313
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24161977,
+          "aligned_cds_bp": 1870634,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12439,
+          "cds_recall_ge50pct": 75.1737,
+          "cds_exons_ge80pct": 12115,
+          "cds_recall_ge80pct": 73.2157,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 222,
+          "high_gc70_recall_ge50pct": 20.237
+        }
+      },
+      "cactus_ab_p075": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/cactus_ab_p075/galGal6.maf.gz",
+        "total_ref_blocks": 105414,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38627192,
+            "aligned_cds_bp": 2314766,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15239,
+            "cds_recall_ge50pct": 92.0952,
+            "cds_exons_ge80pct": 15143,
+            "cds_recall_ge80pct": 91.5151,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 559,
+            "high_gc70_recall_ge50pct": 50.9572
+          },
+          "falPer1": {
+            "aligned_bp": 34345160,
+            "aligned_cds_bp": 2250229,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14783,
+            "cds_recall_ge50pct": 89.3395,
+            "cds_exons_ge80pct": 14539,
+            "cds_recall_ge80pct": 87.8649,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 421,
+            "high_gc70_recall_ge50pct": 38.3774
+          },
+          "ficAlb2": {
+            "aligned_bp": 27927182,
+            "aligned_cds_bp": 2153964,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14268,
+            "cds_recall_ge50pct": 86.2271,
+            "cds_exons_ge80pct": 13935,
+            "cds_recall_ge80pct": 84.2147,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 434,
+            "high_gc70_recall_ge50pct": 39.5624
+          },
+          "taeGut2": {
+            "aligned_bp": 25948555,
+            "aligned_cds_bp": 1935680,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12830,
+            "cds_recall_ge50pct": 77.5367,
+            "cds_exons_ge80pct": 12558,
+            "cds_recall_ge80pct": 75.8929,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 328,
+            "high_gc70_recall_ge50pct": 29.8997
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 25942647,
+          "aligned_cds_bp": 1933286,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12817,
+          "cds_recall_ge50pct": 77.4581,
+          "cds_exons_ge80pct": 12545,
+          "cds_recall_ge80pct": 75.8143,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 328,
+          "high_gc70_recall_ge50pct": 29.8997
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 5908,
+          "xchr_aligned_cds_bp": 2394,
+          "xchr_block_hits": 68
+        },
+        "neoaves_union": {
+          "aligned_bp": 35030317,
+          "aligned_cds_bp": 2294172,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15081,
+          "cds_recall_ge50pct": 91.1404,
+          "cds_exons_ge80pct": 14868,
+          "cds_recall_ge80pct": 89.8531,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 524,
+          "high_gc70_recall_ge50pct": 47.7666
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24163668,
+          "aligned_cds_bp": 1870888,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12436,
+          "cds_recall_ge50pct": 75.1556,
+          "cds_exons_ge80pct": 12119,
+          "cds_recall_ge80pct": 73.2399,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 218,
+          "high_gc70_recall_ge50pct": 19.8724
+        }
+      },
+      "engine_b_unmask": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/engine_b_unmask/galGal6.maf.gz",
+        "total_ref_blocks": 106046,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38604373,
+            "aligned_cds_bp": 2311687,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15222,
+            "cds_recall_ge50pct": 91.9925,
+            "cds_exons_ge80pct": 15123,
+            "cds_recall_ge80pct": 91.3942,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 558,
+            "high_gc70_recall_ge50pct": 50.866
+          },
+          "falPer1": {
+            "aligned_bp": 34973224,
+            "aligned_cds_bp": 2278766,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14990,
+            "cds_recall_ge50pct": 90.5904,
+            "cds_exons_ge80pct": 14727,
+            "cds_recall_ge80pct": 89.001,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 485,
+            "high_gc70_recall_ge50pct": 44.2115
+          },
+          "ficAlb2": {
+            "aligned_bp": 28250317,
+            "aligned_cds_bp": 2170038,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14379,
+            "cds_recall_ge50pct": 86.8979,
+            "cds_exons_ge80pct": 14031,
+            "cds_recall_ge80pct": 84.7948,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 459,
+            "high_gc70_recall_ge50pct": 41.8414
+          },
+          "taeGut2": {
+            "aligned_bp": 26246378,
+            "aligned_cds_bp": 1954409,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12963,
+            "cds_recall_ge50pct": 78.3405,
+            "cds_exons_ge80pct": 12673,
+            "cds_recall_ge80pct": 76.5879,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 347,
+            "high_gc70_recall_ge50pct": 31.6317
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 26241177,
+          "aligned_cds_bp": 1951951,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12950,
+          "cds_recall_ge50pct": 78.2619,
+          "cds_exons_ge80pct": 12660,
+          "cds_recall_ge80pct": 76.5093,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 347,
+          "high_gc70_recall_ge50pct": 31.6317
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 5201,
+          "xchr_aligned_cds_bp": 2458,
+          "xchr_block_hits": 53
+        },
+        "neoaves_union": {
+          "aligned_bp": 35571444,
+          "aligned_cds_bp": 2311355,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15191,
+          "cds_recall_ge50pct": 91.8052,
+          "cds_exons_ge80pct": 14974,
+          "cds_recall_ge80pct": 90.4937,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 560,
+          "high_gc70_recall_ge50pct": 51.0483
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24453929,
+          "aligned_cds_bp": 1890810,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12576,
+          "cds_recall_ge50pct": 76.0017,
+          "cds_exons_ge80pct": 12223,
+          "cds_recall_ge80pct": 73.8684,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 238,
+          "high_gc70_recall_ge50pct": 21.6955
+        }
+      },
+      "cactus_b_unmask": {
+        "maf_path": "/home/yzk/workspace/cactus-v4-local/exp2_5sp/cactus_b_unmask/galGal6.maf.gz",
+        "total_ref_blocks": 105876,
+        "galGal6_total_bp": 42871177,
+        "galGal6_total_cds_bp": 2533035,
+        "per_species": {
+          "melGal5": {
+            "aligned_bp": 38599876,
+            "aligned_cds_bp": 2311703,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 15221,
+            "cds_recall_ge50pct": 91.9865,
+            "cds_exons_ge80pct": 15123,
+            "cds_recall_ge80pct": 91.3942,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 557,
+            "high_gc70_recall_ge50pct": 50.7748
+          },
+          "falPer1": {
+            "aligned_bp": 34969892,
+            "aligned_cds_bp": 2278520,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14990,
+            "cds_recall_ge50pct": 90.5904,
+            "cds_exons_ge80pct": 14732,
+            "cds_recall_ge80pct": 89.0312,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 485,
+            "high_gc70_recall_ge50pct": 44.2115
+          },
+          "ficAlb2": {
+            "aligned_bp": 28228751,
+            "aligned_cds_bp": 2168347,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 14374,
+            "cds_recall_ge50pct": 86.8677,
+            "cds_exons_ge80pct": 14025,
+            "cds_recall_ge80pct": 84.7586,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 464,
+            "high_gc70_recall_ge50pct": 42.2972
+          },
+          "taeGut2": {
+            "aligned_bp": 26211288,
+            "aligned_cds_bp": 1952148,
+            "cds_exons_total": 16547,
+            "cds_exons_ge50pct": 12934,
+            "cds_recall_ge50pct": 78.1652,
+            "cds_exons_ge80pct": 12638,
+            "cds_recall_ge80pct": 76.3764,
+            "high_gc70_total": 1097,
+            "high_gc70_ge50pct": 343,
+            "high_gc70_recall_ge50pct": 31.2671
+          }
+        },
+        "taeGut2_orthologous_only": {
+          "aligned_bp": 26206362,
+          "aligned_cds_bp": 1949873,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12922,
+          "cds_recall_ge50pct": 78.0927,
+          "cds_exons_ge80pct": 12626,
+          "cds_recall_ge80pct": 76.3039,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 343,
+          "high_gc70_recall_ge50pct": 31.2671
+        },
+        "taeGut2_cross_chr_fp": {
+          "xchr_aligned_bp": 4926,
+          "xchr_aligned_cds_bp": 2275,
+          "xchr_block_hits": 47
+        },
+        "neoaves_union": {
+          "aligned_bp": 35568560,
+          "aligned_cds_bp": 2311099,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 15198,
+          "cds_recall_ge50pct": 91.8475,
+          "cds_exons_ge80pct": 14976,
+          "cds_recall_ge80pct": 90.5058,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 565,
+          "high_gc70_recall_ge50pct": 51.5041
+        },
+        "neoaves_all_conserved": {
+          "aligned_bp": 24419369,
+          "aligned_cds_bp": 1887923,
+          "cds_exons_total": 16547,
+          "cds_exons_ge50pct": 12537,
+          "cds_recall_ge50pct": 75.766,
+          "cds_exons_ge80pct": 12188,
+          "cds_recall_ge80pct": 73.6569,
+          "high_gc70_total": 1097,
+          "high_gc70_ge50pct": 232,
+          "high_gc70_recall_ge50pct": 21.1486
+        }
+      }
+    }
+  }
+}

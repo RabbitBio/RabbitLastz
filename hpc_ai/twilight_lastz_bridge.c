@@ -14,25 +14,54 @@
 static int     g_hpc_ai_enabled   = 0;
 static int     g_hpc_ai_cli_set   = 0;
 static int     g_hpc_ai_env_done  = 0;
+static int     g_hpc_ai_env_mode  = 0; // 0=off, 1=rescue, 3=full, 5=engine_b, 6=cactus(A+B <=2600), 7=cactus_b(B <=2600)
 static double  g_hpc_ai_min_prob  = 0.0; // <= 0 => use trained TWI_A_DEFAULT_Q10
 static score   g_hpc_ai_hsp_floor = 1650;
-static int     g_hpc_ai_cal_score = 0;
+static int     g_hpc_ai_cal_score   = 0;
+static int     g_hpc_ai_unmask_b    = 0;
+static int     g_hpc_ai_stats_on    = 0;
 
-static void twi_apply_env_once(const control *params) {
-    if (g_hpc_ai_cli_set || g_hpc_ai_env_done) return;
+static unsigned long long g_stat_calls = 0ULL;
+static unsigned long long g_stat_nr1   = 0ULL;
+static unsigned long long g_stat_nr2   = 0ULL;
+
+__attribute__((destructor))
+static void twi_stats_dtor(void) {
+    if (g_hpc_ai_stats_on) {
+        fprintf(stderr, "[M::hpc_ai] calls=%llu nr1_rescued=%llu nr2_engine_b_rescued=%llu\n",
+                g_stat_calls, g_stat_nr1, g_stat_nr2);
+    }
+}
+
+static void twi_parse_env_once(void) {
+    if (g_hpc_ai_env_done) return;
     g_hpc_ai_env_done = 1;
+    const char *st = getenv("RLZ_HPC_AI_STATS");
+    if (st && st[0] == '1') g_hpc_ai_stats_on = 1;
+    if (g_hpc_ai_cli_set) return;
     const char *env = getenv("RLZ_HPC_AI");
     if (!env || env[0] == '\0' || strcmp(env, "0") == 0 || strcmp(env, "off") == 0) return;
     if (strcmp(env, "full") == 0 || strcmp(env, "1") == 0) {
-        g_hpc_ai_enabled = 3;
+        g_hpc_ai_env_mode = 3;
     } else if (strcmp(env, "rescue") == 0) {
-        g_hpc_ai_enabled = 1;
+        g_hpc_ai_env_mode = 1;
+    } else if (strcmp(env, "engine_b") == 0 || strcmp(env, "b") == 0) {
+        g_hpc_ai_env_mode  = 5;
+        g_hpc_ai_cal_score = 1;
+        g_hpc_ai_unmask_b  = 1;
     } else if (strcmp(env, "cactus") == 0) {
-        if (params != NULL && params->hspThreshold.t == 'S' && params->hspThreshold.s <= 2600) {
-            g_hpc_ai_enabled   = 3;
-            g_hpc_ai_cal_score = 1;
-        }
+        g_hpc_ai_env_mode  = 6;
+        g_hpc_ai_cal_score = 1;
+    } else if (strcmp(env, "cactus_b") == 0) {
+        g_hpc_ai_env_mode  = 7;
+        g_hpc_ai_cal_score = 1;
+        g_hpc_ai_unmask_b  = 1;
     }
+    const char *eu = getenv("RLZ_HPC_AI_UNMASK");
+    if (eu && eu[0] != '\0') {
+        g_hpc_ai_unmask_b = (eu[0] == '1') ? 1 : 0;
+    }
+    twilight_engine_b_set_ignore_softmask(g_hpc_ai_unmask_b);
     const char *ep = getenv("RLZ_HPC_AI_MIN_PROB");
     if (ep && ep[0] != '\0') {
         double p = atof(ep);
@@ -40,19 +69,34 @@ static void twi_apply_env_once(const control *params) {
     }
 }
 
+static int twi_effective_mode(const control *params) {
+    twi_parse_env_once();
+    if (g_hpc_ai_cli_set) return g_hpc_ai_enabled;
+    if (g_hpc_ai_env_mode == 6) {
+        if (params != NULL && params->hspThreshold.t == 'S' && params->hspThreshold.s <= 2600) return 3;
+        return 0;
+    }
+    if (g_hpc_ai_env_mode == 7) {
+        if (params != NULL && params->hspThreshold.t == 'S' && params->hspThreshold.s <= 2600) return 5;
+        return 0;
+    }
+    return g_hpc_ai_env_mode;
+}
+
 void twilight_hpc_ai_set_enabled(int enabled, double min_prob) {
     g_hpc_ai_cli_set = 1;
     if (enabled == 1 && g_hpc_ai_enabled == 3) {
         // Keep `--hpc-ai-full` active when `--hpc-ai-min-prob=<p>` is also supplied
     } else {
-        g_hpc_ai_enabled = enabled; // 0=off, 1=Engine A, 2=Classical, 3=Full A+B, 4=Engine B only
+        g_hpc_ai_enabled = enabled; // 0=off, 1=Engine A, 2=Classical, 3=Full A+B, 4=Engine B blind, 5=Engine B gated
     }
     if (min_prob > 0.0) g_hpc_ai_min_prob = min_prob;
     else if (!enabled)  g_hpc_ai_min_prob = 0.0;
 }
 
 int twilight_hpc_ai_is_enabled(void) {
-    return g_hpc_ai_enabled;
+    twi_parse_env_once();
+    return g_hpc_ai_cli_set ? g_hpc_ai_enabled : g_hpc_ai_env_mode;
 }
 
 void twilight_hpc_ai_set_hsp_floor(score floor_s) {
@@ -72,9 +116,9 @@ int twilight_hpc_ai_get_calibrate_score(void) {
 }
 
 int twilight_hpc_ai_should_lower_hsp(const control *params) {
-    twi_apply_env_once(params);
-    if (!g_hpc_ai_enabled || g_hpc_ai_enabled == 4 || params == NULL) return 0;
-    if (!params->gappedExtend) return 0;
+    int mode = twi_effective_mode(params);
+    if (!mode || mode == 4 || mode == 5 || params == NULL) return 0;
+    if (params->selfCompare || !params->gappedExtend) return 0;
     if (params->hspThreshold.t != 'S') return 0;
     if (params->hspThreshold.s <= g_hpc_ai_hsp_floor) return 0;
     if (params->searchLimit > 0) return 0;
@@ -82,9 +126,9 @@ int twilight_hpc_ai_should_lower_hsp(const control *params) {
 }
 
 int twilight_hpc_ai_is_active_for_gapped(const control *params) {
-    twi_apply_env_once(params);
-    if (!g_hpc_ai_enabled || params == NULL) return 0;
-    if (!params->gappedExtend) return 0;
+    int mode = twi_effective_mode(params);
+    if (!mode || params == NULL) return 0;
+    if (params->selfCompare || !params->gappedExtend) return 0;
     if (params->hspThreshold.t != 'S') return 0;
     if (params->searchLimit > 0) return 0;
     return 1;
@@ -422,8 +466,9 @@ static alignel *run_engine_b_seedless_pass(
     TwiTileJob *jobs = (TwiTileJob *)calloc(job_cap, sizeof(TwiTileJob));
     if (!jobs) return alignList_cur;
 
+    const int eff_mode = twi_effective_mode(params);
     if (alignList_cur == NULL) {
-        if (g_hpc_ai_enabled == 4 &&
+        if (eff_mode == 4 &&
             target->partition.p == NULL && query->partition.p == NULL &&
             target->len <= 1250000u && query->len <= 1250000u) {
             const uint32_t t_clen = (uint32_t)target->len;
@@ -660,8 +705,8 @@ static alignel *run_engine_b_seedless_pass(
         uint32_t qe = (uint32_t)cur->end2;
 
         if (is_covered_2d_50pct(cur_t_ivs, n_cur_ivs, tb, te, qb, qe) ||
-            is_mostly_softmasked_50pct(target->v, tb, te) ||
-            is_mostly_softmasked_50pct(query->v,  qb, qe) ||
+            (!g_hpc_ai_unmask_b && (is_mostly_softmasked_50pct(target->v, tb, te) ||
+                                    is_mostly_softmasked_50pct(query->v,  qb, qe))) ||
             seq_dinuc_entropy(target->v, tb, te) < 1.85 ||
             seq_dinuc_entropy(query->v,  qb, qe) < 1.85) {
             free_align_list(cur);
@@ -671,6 +716,7 @@ static alignel *run_engine_b_seedless_pass(
         if (g_hpc_ai_cal_score && cur->s < main_gap_s) {
             cur->s = main_gap_s;
         }
+        if (g_hpc_ai_stats_on) __atomic_fetch_add(&g_stat_nr2, 1ULL, __ATOMIC_RELAXED);
         *b_tail = cur;
         b_tail = &cur->next;
     }
@@ -691,8 +737,10 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
     chainer    chain_connect_penalty,
     u64        maxPairedBases
 ) {
+    const int eff_mode = twi_effective_mode(params);
+    if (g_hpc_ai_stats_on) __atomic_fetch_add(&g_stat_calls, 1ULL, __ATOMIC_RELAXED);
     if (raw_anchors == NULL || raw_anchors->len == 0u) {
-        if (g_hpc_ai_enabled == 3 || g_hpc_ai_enabled == 4) {
+        if (eff_mode == 3 || eff_mode == 4 || eff_mode == 5) {
             return run_engine_b_seedless_pass(target, targetRev, query, queryRev, NULL, params, traceback, maxPairedBases);
         }
         return NULL;
@@ -756,8 +804,8 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
         free_segment_table(main_st);
     }
 
-    if (n_twi_raw == 0u || g_hpc_ai_enabled == 4) {
-        if (g_hpc_ai_enabled == 3 || g_hpc_ai_enabled == 4) {
+    if (n_twi_raw == 0u || eff_mode == 4 || eff_mode == 5) {
+        if (eff_mode == 3 || eff_mode == 4 || eff_mode == 5) {
             return run_engine_b_seedless_pass(target, targetRev, query, queryRev, alignList_main, params, traceback, maxPairedBases);
         }
         return alignList_main;
@@ -919,7 +967,7 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
     }
 
     int32_t thresh_q10;
-    if (g_hpc_ai_enabled == 2) {
+    if (eff_mode == 2) {
         for (uint32_t i = 0u; i < total_cands; i++) {
             q10_scores[i] = twilight_classical_eval_one(all_ctx + (size_t)i * TWI_CTX_DIM);
         }
@@ -997,8 +1045,8 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
         uint32_t qb = (cur->beg2 > 0u) ? (uint32_t)(cur->beg2 - 1u) : 0u;
         uint32_t qe = (uint32_t)cur->end2;
         if (is_covered_2d_50pct(main_t_ivs, n_main_t_ivs, tb, te, qb, qe) ||
-            (g_hpc_ai_enabled != 2 && (is_mostly_softmasked_50pct(target->v, tb, te) ||
-                                       is_mostly_softmasked_50pct(query->v,  qb, qe)))) {
+            (eff_mode != 2 && (is_mostly_softmasked_50pct(target->v, tb, te) ||
+                               is_mostly_softmasked_50pct(query->v,  qb, qe)))) {
             free_align_list(cur);
             continue;
         }
@@ -1006,13 +1054,14 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
         if (g_hpc_ai_cal_score && cur->s < main_gap_s) {
             cur->s = main_gap_s;
         }
+        if (g_hpc_ai_stats_on) __atomic_fetch_add(&g_stat_nr1, 1ULL, __ATOMIC_RELAXED);
         *kept_tail = cur;
         kept_tail = &cur->next;
     }
     free(main_t_ivs);
 
     alignel *merged_a = weave_align_lists_deterministic(alignList_main, kept_head);
-    if (g_hpc_ai_enabled == 3) {
+    if (eff_mode == 3) {
         return run_engine_b_seedless_pass(target, targetRev, query, queryRev, merged_a, params, traceback, maxPairedBases);
     }
     return merged_a;

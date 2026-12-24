@@ -33,6 +33,18 @@ uint32_t twilight_extract_seq4_u8_range(
     uint8_t       *out_rep16  // [u_cnt]
 );
 
+// Same as above, with `ignore_softmask != 0` bypassing lowercase soft-mask penalties
+// (used inside 3-anchor collinear syntenic gaps in Cactus where Red over-masks High-GC exons).
+uint32_t twilight_extract_seq4_u8_range_ex(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
+    int            ignore_softmask,
+    uint8_t       *out_x4,    // [4 * u_cnt * 64]
+    uint8_t       *out_rep16  // [u_cnt]
+);
+
 #ifdef __cplusplus
 }
 #endif

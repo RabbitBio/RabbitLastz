@@ -22,6 +22,16 @@ static inline int32_t twi_b_max3(int32_t a, int32_t b, int32_t c) {
     return (m > c) ? m : c;
 }
 
+static int g_eng_b_ignore_softmask = 0;
+
+void twilight_engine_b_set_ignore_softmask(int ignore) {
+    g_eng_b_ignore_softmask = ignore ? 1 : 0;
+}
+
+int twilight_engine_b_get_ignore_softmask(void) {
+    return g_eng_b_ignore_softmask;
+}
+
 int32_t twilight_engine_b_default_corridor_thresh(void) {
     return (int32_t)TWI_B_CORRIDOR_THRESH;
 }
@@ -248,7 +258,7 @@ static uint32_t encode_window_raw_u8(
         return 0u;
     }
 
-    twilight_extract_seq4_u8_range(seq, seq_len, pad_beg, pad_n16, x4, rep_pad);
+    twilight_extract_seq4_u8_range_ex(seq, seq_len, pad_beg, pad_n16, g_eng_b_ignore_softmask, x4, rep_pad);
 
     build_b_im2col_k3(x4, (int)pad_n4, 64, 1, z);
 #if defined(__AVX512VNNI__)
