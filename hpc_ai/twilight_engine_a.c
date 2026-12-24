@@ -6,12 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX512VNNI__) || defined(__AVX2__)
-#include <immintrin.h>
-#endif
-
 #if defined(__ARM_FEATURE_SME)
 #include <arm_sme.h>
+#elif defined(__ARM_FEATURE_SVE2)
+#include <arm_sve.h>
+#elif defined(__AVX512VNNI__) || defined(__AVX2__)
+#include <immintrin.h>
 #endif
 
 static inline int32_t twi_a_clamp_u7(int32_t v) {
@@ -68,63 +68,195 @@ static void twi_a_init_packed(void) {
 
 #if defined(__ARM_FEATURE_SME)
 
-// LineShine LingKun LX2 ARMv9 SME outer-product 2D ZA tile GEMM (512-bit SVL -> 16x16 ZA0.S..ZA3.S tiles):
-// Accumulates 16 sequence rows x 64 output channels simultaneously in ZA0.S..ZA3.S (1,024 MACs / USMOPA!).
+// Pure streaming ARMv9 512-bit SME outer-product 2D ZA tile GEMM (4 tiles ZA0..ZA3 = 16x64):
+// Processes ALL `n_m16` row-blocks in ONE single streaming-mode entry (zero scalar packing,
+// zero stack bounce, pure SVE vector epilogue -> 100% bit-identical to scalar & AVX-512 VNNI!).
 __arm_locally_streaming __arm_new("za")
-static int gemm_m16_k_64_sme_tiles(
-    const uint8_t * restrict x_mk,
-    int M16,
-    int K,
-    const int8_t (* restrict w_pk)[64],
+static int gemm_a_sme_panels(
+    const uint8_t (* restrict x_panels)[64], // [n_m16 * k4][64]
+    int n_m16,
+    int k4,
+    const int8_t (* restrict w_pk)[64],      // [4 * k4][64]
     const int32_t * restrict bias64,
     int shift,
     uint8_t * restrict y_m64
 ) {
-    if (svcntb() != 64u) return 0; // require 512-bit Streaming SVE / ZA (LineShine LX2)
-    const int k4 = K >> 2;
-    const svbool_t p8  = svptrue_b8();
-    const svbool_t p32 = svptrue_b32();
-    const int32_t rnd  = 1 << (shift - 1);
+    if (svcntb() != 64u) return 0;
+    const svbool_t   p8     = svptrue_b8();
+    const svbool_t   p32    = svptrue_b32();
+    const svint32_t  v_rnd  = svdup_n_s32(1 << (shift - 1));
+    const svint32_t  v_zero = svdup_n_s32(0);
+    const svint32_t  v_hi   = svdup_n_s32(127);
+    const svuint32_t v_sh   = svdup_n_u32((uint32_t)shift);
 
     const int8_t (*w0)[64] = w_pk + 0 * k4;
     const int8_t (*w1)[64] = w_pk + 1 * k4;
     const int8_t (*w2)[64] = w_pk + 2 * k4;
     const int8_t (*w3)[64] = w_pk + 3 * k4;
 
-    uint8_t x_col64[64] __attribute__((aligned(64)));
-    int32_t row_out[16] __attribute__((aligned(64)));
+    const svint32_t b0 = svadd_s32_x(p32, svld1_s32(p32, bias64 +  0), v_rnd);
+    const svint32_t b1 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 16), v_rnd);
+    const svint32_t b2 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 32), v_rnd);
+    const svint32_t b3 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 48), v_rnd);
 
-    for (int m0 = 0; m0 < M16; m0 += 16) {
+    for (int mb = 0; mb < n_m16; mb++) {
+        const uint8_t (*xp)[64] = x_panels + mb * k4;
         svzero_za();
         for (int g = 0; g < k4; g++) {
-            for (int r = 0; r < 16; r++) {
-                const uint8_t *src4 = x_mk + (size_t)(m0 + r) * K + 4 * g;
-                x_col64[4 * r + 0] = src4[0];
-                x_col64[4 * r + 1] = src4[1];
-                x_col64[4 * r + 2] = src4[2];
-                x_col64[4 * r + 3] = src4[3];
-            }
-            svuint8_t zn = svld1_u8(p8, x_col64);
+            svuint8_t zn = svld1_u8(p8, xp[g]);
             svusmopa_za32_u8_m(0, p8, p8, zn, svld1_s8(p8, w0[g]));
             svusmopa_za32_u8_m(1, p8, p8, zn, svld1_s8(p8, w1[g]));
             svusmopa_za32_u8_m(2, p8, p8, zn, svld1_s8(p8, w2[g]));
             svusmopa_za32_u8_m(3, p8, p8, zn, svld1_s8(p8, w3[g]));
         }
-
-        const svint32_t zb = svdup_n_s32(0);
-        for (int r = 0; r < 16; r++) {
-            uint8_t *dst = y_m64 + (size_t)(m0 + r) * 64;
-            svst1_s32(p32, row_out, svread_hor_za32_s32_m(zb, p32, 0, (uint32_t)r));
-            for (int j = 0; j < 16; j++) dst[ 0 + j] = (uint8_t)twi_a_clamp_u7((row_out[j] + bias64[ 0 + j] + rnd) >> shift);
-            svst1_s32(p32, row_out, svread_hor_za32_s32_m(zb, p32, 1, (uint32_t)r));
-            for (int j = 0; j < 16; j++) dst[16 + j] = (uint8_t)twi_a_clamp_u7((row_out[j] + bias64[16 + j] + rnd) >> shift);
-            svst1_s32(p32, row_out, svread_hor_za32_s32_m(zb, p32, 2, (uint32_t)r));
-            for (int j = 0; j < 16; j++) dst[32 + j] = (uint8_t)twi_a_clamp_u7((row_out[j] + bias64[32 + j] + rnd) >> shift);
-            svst1_s32(p32, row_out, svread_hor_za32_s32_m(zb, p32, 3, (uint32_t)r));
-            for (int j = 0; j < 16; j++) dst[48 + j] = (uint8_t)twi_a_clamp_u7((row_out[j] + bias64[48 + j] + rnd) >> shift);
+        uint8_t *y_blk = y_m64 + (size_t)mb * (16u * 64u);
+        for (uint32_t r = 0u; r < 16u; r++) {
+            uint8_t *dst = y_blk + (size_t)r * 64u;
+            svint32_t z0 = svadd_s32_x(p32, svread_hor_za32_s32_m(v_zero, p32, 0, r), b0);
+            svint32_t z1 = svadd_s32_x(p32, svread_hor_za32_s32_m(v_zero, p32, 1, r), b1);
+            svint32_t z2 = svadd_s32_x(p32, svread_hor_za32_s32_m(v_zero, p32, 2, r), b2);
+            svint32_t z3 = svadd_s32_x(p32, svread_hor_za32_s32_m(v_zero, p32, 3, r), b3);
+            z0 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, z0, v_sh), v_zero), v_hi);
+            z1 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, z1, v_sh), v_zero), v_hi);
+            z2 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, z2, v_sh), v_zero), v_hi);
+            z3 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, z3, v_sh), v_zero), v_hi);
+            svst1b_s32(p32, (int8_t *)(dst +  0), z0);
+            svst1b_s32(p32, (int8_t *)(dst + 16), z1);
+            svst1b_s32(p32, (int8_t *)(dst + 32), z2);
+            svst1b_s32(p32, (int8_t *)(dst + 48), z3);
         }
     }
     return 1;
+}
+
+// Direct zero-copy Stem packer: packs [x(k-1)(16), x(k)(16), x(k+1)(16), ctx(16)] into [12][16][64]
+static void pack_a_stem_sme_panels(
+    const uint8_t * restrict x_seq,
+    const uint8_t * restrict x_ctx,
+    uint8_t (* restrict x_panels)[64] // [12 * 16][64]
+) {
+    uint32_t ctx4[4];
+    memcpy(ctx4, x_ctx, 16);
+    for (int mb = 0; mb < (TWI_SEQ_LEN / 16); mb++) {
+        uint8_t (*xp)[64] = x_panels + mb * 16;
+        const int m0 = mb * 16;
+        for (int r = 0; r < 16; r++) {
+            const int k = m0 + r;
+            const uint8_t *s_cur = x_seq + (size_t)k * 16u;
+            if (k >= 1) {
+                const uint8_t *s_prev = x_seq + (size_t)(k - 1) * 16u;
+                for (int g = 0; g < 4; g++) memcpy(xp[g] + 4 * r, s_prev + 4 * g, 4);
+            } else {
+                for (int g = 0; g < 4; g++) memset(xp[g] + 4 * r, 0, 4);
+            }
+            for (int g = 0; g < 4; g++) memcpy(xp[4 + g] + 4 * r, s_cur + 4 * g, 4);
+            if (k + 1 < TWI_SEQ_LEN) {
+                const uint8_t *s_next = x_seq + (size_t)(k + 1) * 16u;
+                for (int g = 0; g < 4; g++) memcpy(xp[8 + g] + 4 * r, s_next + 4 * g, 4);
+            } else {
+                for (int g = 0; g < 4; g++) memset(xp[8 + g] + 4 * r, 0, 4);
+            }
+            for (int g = 0; g < 4; g++) memcpy(xp[12 + g] + 4 * r, &ctx4[g], 4);
+        }
+    }
+}
+
+// Direct zero-copy dilated-conv im2col packer: packs [h(k-dil)(64), h(k)(64), h(k+dil)(64)] into [12][48][64]
+static void pack_a_im2col_sme_panels(
+    const uint8_t * restrict h_buf,
+    int dil,
+    uint8_t (* restrict x_panels)[64] // [12 * 48][64]
+) {
+    for (int mb = 0; mb < (TWI_SEQ_LEN / 16); mb++) {
+        uint8_t (*xp)[64] = x_panels + mb * 48;
+        const int m0 = mb * 16;
+        for (int r = 0; r < 16; r++) {
+            const int k = m0 + r;
+            const uint8_t *s_cur = h_buf + (size_t)k * 64u;
+            if (k >= dil) {
+                const uint8_t *s_prev = h_buf + (size_t)(k - dil) * 64u;
+                for (int g = 0; g < 16; g++) memcpy(xp[g] + 4 * r, s_prev + 4 * g, 4);
+            } else {
+                for (int g = 0; g < 16; g++) memset(xp[g] + 4 * r, 0, 4);
+            }
+            for (int g = 0; g < 16; g++) memcpy(xp[16 + g] + 4 * r, s_cur + 4 * g, 4);
+            if (k + dil < TWI_SEQ_LEN) {
+                const uint8_t *s_next = h_buf + (size_t)(k + dil) * 64u;
+                for (int g = 0; g < 16; g++) memcpy(xp[32 + g] + 4 * r, s_next + 4 * g, 4);
+            } else {
+                for (int g = 0; g < 16; g++) memset(xp[32 + g] + 4 * r, 0, 4);
+            }
+        }
+    }
+}
+
+#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+// Zero-horizontal-reduction M=1 SVE2-i8mm GEMV reusing pre-packed SME weights [4][k4][64]
+static void gemm_a_m1_k_64_usdot(
+    const uint8_t * restrict x_k,
+    int K,
+    const int8_t (* restrict w_pk)[64],
+    const int32_t * restrict bias64,
+    int shift,
+    uint8_t * restrict y64
+) {
+    const int k4 = K >> 2;
+    const svbool_t   p8     = svptrue_b8();
+    const svbool_t   p32    = svptrue_b32();
+    const svint32_t  v_rnd  = svdup_n_s32(1 << (shift - 1));
+    const svint32_t  v_zero = svdup_n_s32(0);
+    const svint32_t  v_hi   = svdup_n_s32(127);
+    const svuint32_t v_sh   = svdup_n_u32((uint32_t)shift);
+
+    const int8_t (*w0)[64] = w_pk + 0 * k4;
+    const int8_t (*w1)[64] = w_pk + 1 * k4;
+    const int8_t (*w2)[64] = w_pk + 2 * k4;
+    const int8_t (*w3)[64] = w_pk + 3 * k4;
+
+    svint32_t a0 = svadd_s32_x(p32, svld1_s32(p32, bias64 +  0), v_rnd);
+    svint32_t a1 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 16), v_rnd);
+    svint32_t a2 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 32), v_rnd);
+    svint32_t a3 = svadd_s32_x(p32, svld1_s32(p32, bias64 + 48), v_rnd);
+
+    for (int g = 0; g < k4; g++) {
+        uint32_t u4;
+        memcpy(&u4, x_k + 4 * g, 4);
+        svuint8_t vx = svreinterpret_u8_u32(svdup_n_u32(u4));
+        a0 = svusdot_s32(a0, vx, svld1_s8(p8, w0[g]));
+        a1 = svusdot_s32(a1, vx, svld1_s8(p8, w1[g]));
+        a2 = svusdot_s32(a2, vx, svld1_s8(p8, w2[g]));
+        a3 = svusdot_s32(a3, vx, svld1_s8(p8, w3[g]));
+    }
+    a0 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, a0, v_sh), v_zero), v_hi);
+    a1 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, a1, v_sh), v_zero), v_hi);
+    a2 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, a2, v_sh), v_zero), v_hi);
+    a3 = svmin_s32_x(p32, svmax_s32_x(p32, svasr_s32_x(p32, a3, v_sh), v_zero), v_hi);
+    svst1b_s32(p32, (int8_t *)(y64 +  0), a0);
+    svst1b_s32(p32, (int8_t *)(y64 + 16), a1);
+    svst1b_s32(p32, (int8_t *)(y64 + 32), a2);
+    svst1b_s32(p32, (int8_t *)(y64 + 48), a3);
+}
+#endif
+
+static inline void twi_a_resid_clamp_u7(uint8_t * restrict h, const uint8_t * restrict d, int n) {
+    int i = 0;
+#if defined(__ARM_FEATURE_SVE2)
+    if (svcnth() == 32u) {
+        const svbool_t  p16 = svptrue_b16();
+        const svint16_t v0  = svdup_n_s16(0);
+        const svint16_t vhi = svdup_n_s16(127);
+        for (; i + 32 <= n; i += 32) {
+            svint16_t vh = svld1ub_s16(p16, h + i);
+            svint16_t vd = svld1ub_s16(p16, d + i);
+            svint16_t vr = svsub_n_s16_x(p16, svadd_s16_x(p16, vh, vd), 16);
+            vr = svmin_s16_x(p16, svmax_s16_x(p16, vr, v0), vhi);
+            svst1b_s16(p16, (int8_t *)(h + i), vr);
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        h[i] = (uint8_t)twi_a_clamp_u7((int32_t)h[i] + (int32_t)d[i] - 16);
+    }
 }
 
 #elif defined(__AVX512VNNI__)
@@ -436,36 +568,34 @@ int32_t twilight_engine_a_eval_one(
     pthread_once(&g_twi_a_once, twi_a_init_packed);
 #endif
 
-    // Stack-resident L1 buffers (~98 KB total -> 100% L1/L2 cache-resident per thread!)
-    uint8_t stem_in[TWI_SEQ_LEN * 64]  __attribute__((aligned(64)));
+    // Stack-resident L1/L2 buffers (~60-98 KB total -> 100% cache-resident per thread!)
     uint8_t h_buf  [TWI_SEQ_LEN * 64]  __attribute__((aligned(64)));
-    uint8_t z_col  [TWI_SEQ_LEN * 192] __attribute__((aligned(64)));
     uint8_t delta  [TWI_SEQ_LEN * 64]  __attribute__((aligned(64)));
 
-    // 1. Build Stem input [192, 64] = [x(k-1)(16), x(k)(16), x(k+1)(16), ctx(16)]
-    for (int k = 0; k < TWI_SEQ_LEN; k++) {
-        uint8_t *d = stem_in + (size_t)k * 64;
-        if (k >= 1) memcpy(d + 0, x_seq + (size_t)(k - 1) * 16, 16);
-        else        memset(d + 0, 0, 16);
-        memcpy(d + 16, x_seq + (size_t)k * 16, 16);
-        if (k + 1 < TWI_SEQ_LEN) memcpy(d + 32, x_seq + (size_t)(k + 1) * 16, 16);
-        else                     memset(d + 32, 0, 16);
-        memcpy(d + 48, x_ctx, 16);
-    }
-
 #if defined(__ARM_FEATURE_SME)
-    if (gemm_m16_k_64_sme_tiles(stem_in, TWI_SEQ_LEN, 64, &g_pk_stem[0][0], g_twi_stem_b, 8, h_buf)) {
+    uint8_t x_panels[(TWI_SEQ_LEN / 16) * 48][64] __attribute__((aligned(64)));
+    pack_a_stem_sme_panels(x_seq, x_ctx, x_panels);
+    if (gemm_a_sme_panels(x_panels, TWI_SEQ_LEN / 16, 16, &g_pk_stem[0][0], g_twi_stem_b, 8, h_buf)) {
         const int dils[4] = { 1, 2, 4, 8 };
         const int8_t (*b_pks[4])[64] = { &g_pk_b0[0][0], &g_pk_b1[0][0], &g_pk_b2[0][0], &g_pk_b3[0][0] };
         const int32_t *b_bs[4] = { g_twi_b0_b, g_twi_b1_b, g_twi_b2_b, g_twi_b3_b };
         for (int bi = 0; bi < 4; bi++) {
-            build_im2col_k3(h_buf, 64, dils[bi], z_col);
-            gemm_m16_k_64_sme_tiles(z_col, TWI_SEQ_LEN, 192, b_pks[bi], b_bs[bi], 9, delta);
-            for (int i = 0; i < TWI_SEQ_LEN * 64; i++) {
-                h_buf[i] = (uint8_t)twi_a_clamp_u7((int32_t)h_buf[i] + (int32_t)delta[i] - 16);
-            }
+            pack_a_im2col_sme_panels(h_buf, dils[bi], x_panels);
+            gemm_a_sme_panels(x_panels, TWI_SEQ_LEN / 16, 48, b_pks[bi], b_bs[bi], 9, delta);
+            twi_a_resid_clamp_u7(h_buf, delta, TWI_SEQ_LEN * 64);
         }
     } else {
+        uint8_t stem_in[TWI_SEQ_LEN * 64]  __attribute__((aligned(64)));
+        uint8_t z_col  [TWI_SEQ_LEN * 192] __attribute__((aligned(64)));
+        for (int k = 0; k < TWI_SEQ_LEN; k++) {
+            uint8_t *d = stem_in + (size_t)k * 64;
+            if (k >= 1) memcpy(d + 0, x_seq + (size_t)(k - 1) * 16, 16);
+            else        memset(d + 0, 0, 16);
+            memcpy(d + 16, x_seq + (size_t)k * 16, 16);
+            if (k + 1 < TWI_SEQ_LEN) memcpy(d + 32, x_seq + (size_t)(k + 1) * 16, 16);
+            else                     memset(d + 32, 0, 16);
+            memcpy(d + 48, x_ctx, 16);
+        }
         gemm_m_k_64_scalar(stem_in, TWI_SEQ_LEN, 64, g_twi_stem_w, g_twi_stem_b, 8, h_buf);
         const int dils[4] = { 1, 2, 4, 8 };
         const int8_t  *b_ws[4] = { g_twi_b0_w, g_twi_b1_w, g_twi_b2_w, g_twi_b3_w };
@@ -478,7 +608,22 @@ int32_t twilight_engine_a_eval_one(
             }
         }
     }
-#elif defined(__AVX512VNNI__)
+#else
+    uint8_t stem_in[TWI_SEQ_LEN * 64]  __attribute__((aligned(64)));
+    uint8_t z_col  [TWI_SEQ_LEN * 192] __attribute__((aligned(64)));
+
+    // 1. Build Stem input [192, 64] = [x(k-1)(16), x(k)(16), x(k+1)(16), ctx(16)]
+    for (int k = 0; k < TWI_SEQ_LEN; k++) {
+        uint8_t *d = stem_in + (size_t)k * 64;
+        if (k >= 1) memcpy(d + 0, x_seq + (size_t)(k - 1) * 16, 16);
+        else        memset(d + 0, 0, 16);
+        memcpy(d + 16, x_seq + (size_t)k * 16, 16);
+        if (k + 1 < TWI_SEQ_LEN) memcpy(d + 32, x_seq + (size_t)(k + 1) * 16, 16);
+        else                     memset(d + 32, 0, 16);
+        memcpy(d + 48, x_ctx, 16);
+    }
+
+#if defined(__AVX512VNNI__)
     gemm_m_k_64_vnni(stem_in, TWI_SEQ_LEN, 64, &g_pk_stem[0][0], g_twi_stem_b, 8, h_buf);
 
     const int dils[4] = { 1, 2, 4, 8 };
@@ -520,6 +665,7 @@ int32_t twilight_engine_a_eval_one(
             h_buf[i] = (uint8_t)twi_a_clamp_u7((int32_t)h_buf[i] + (int32_t)delta[i] - 16);
         }
     }
+#endif
 #endif
 
     // 2. Power-of-Two Bit-Shift Pooling (0 integer division!)
@@ -565,7 +711,15 @@ int32_t twilight_engine_a_eval_one(
     }
     memcpy(ctx_in + 32, feat, 32); // core_mean[0..31]
 
-#if defined(__AVX512VNNI__)
+#if defined(__ARM_FEATURE_SME) && defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+    if (svcntb() == 64u) {
+        gemm_a_m1_k_64_usdot(ctx_in, 64,  &g_pk_ctx[0][0], g_twi_ctx_b, 8, feat + 192);
+        gemm_a_m1_k_64_usdot(feat,   256, &g_pk_fc1[0][0], g_twi_fc1_b, 9, hid);
+    } else {
+        gemm_m_k_64_scalar(ctx_in, 1, 64,  g_twi_ctx_w, g_twi_ctx_b, 8, feat + 192);
+        gemm_m_k_64_scalar(feat,   1, 256, g_twi_fc1_w, g_twi_fc1_b, 9, hid);
+    }
+#elif defined(__AVX512VNNI__)
     gemm_m_k_64_vnni(ctx_in, 1, 64,  &g_pk_ctx[0][0], g_twi_ctx_b, 8, feat + 192);
     gemm_m_k_64_vnni(feat,   1, 256, &g_pk_fc1[0][0], g_twi_fc1_b, 9, hid);
 #elif defined(__AVX2__)

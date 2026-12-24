@@ -7,6 +7,7 @@
 #include "chain.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -357,25 +358,57 @@ typedef struct {
 } TwiTileJob;
 
 typedef struct {
-    const uint8_t *target_v;
-    const uint8_t *query_v;
-    int32_t        thresh;
-    TwiTileJob    *jobs;
-    uint32_t       n_jobs;
+    const uint8_t  *target_v;
+    const uint8_t  *query_v;
+    int32_t         thresh;
+    TwiTileJob     *jobs;
+    uint32_t        n_jobs;
+    _Atomic uint32_t next_job;
 } TwiMtTileArg;
 
 static void twi_mt_tile_worker(int tid, int nth, void *varg) {
+    (void)tid; (void)nth;
     TwiMtTileArg *arg = (TwiMtTileArg *)varg;
-    for (uint32_t j = (uint32_t)tid; j < arg->n_jobs; j += (uint32_t)nth) {
+
+    // Reusable per-worker HBM HugeTLB buffers (zero per-job malloc/free churn & full HBM bandwidth!)
+    uint8_t *et_loc = NULL; size_t et_cap = 0, et_msz = 0;
+    int32_t *bt_loc = NULL; size_t bt_cap = 0;
+    int8_t  *cq_loc = NULL; size_t cq_cap = 0, cq_msz = 0;
+    int32_t *bq_loc = NULL; size_t bq_cap = 0;
+
+    for (;;) {
+        uint32_t j = atomic_fetch_add_explicit(&arg->next_job, 1u, memory_order_relaxed);
+        if (j >= arg->n_jobs) break;
         TwiTileJob *jb = &arg->jobs[j];
-        uint8_t *et_loc = (uint8_t *)malloc((size_t)jb->u_cnt * 128);
-        int32_t *bt_loc = (int32_t *)malloc((size_t)jb->u_cnt * sizeof(int32_t));
-        int8_t  *cq_loc = (int8_t  *)malloc((size_t)jb->v_cnt * 128);
-        int32_t *bq_loc = (int32_t *)malloc((size_t)jb->v_cnt * sizeof(int32_t));
+
+        size_t need_et = (size_t)jb->u_cnt * 128u;
+        size_t need_cq = (size_t)jb->v_cnt * 128u;
+        if (need_et > et_cap) {
+            size_t nc = (need_et < (256u << 10)) ? (256u << 10) : need_et;
+            twilight_engine_b_hbm_free(et_loc, &et_msz);
+            et_loc = (uint8_t *)twilight_engine_b_hbm_alloc(nc, &et_msz);
+            et_cap = et_loc ? nc : 0;
+        }
+        if ((size_t)jb->u_cnt > bt_cap) {
+            free(bt_loc);
+            bt_cap = (jb->u_cnt < 2048u) ? 2048u : (size_t)jb->u_cnt;
+            bt_loc = (int32_t *)malloc(bt_cap * sizeof(int32_t));
+        }
+        if (need_cq > cq_cap) {
+            size_t nc = (need_cq < (256u << 10)) ? (256u << 10) : need_cq;
+            twilight_engine_b_hbm_free(cq_loc, &cq_msz);
+            cq_loc = (int8_t *)twilight_engine_b_hbm_alloc(nc, &cq_msz);
+            cq_cap = cq_loc ? nc : 0;
+        }
+        if ((size_t)jb->v_cnt > bq_cap) {
+            free(bq_loc);
+            bq_cap = (jb->v_cnt < 2048u) ? 2048u : (size_t)jb->v_cnt;
+            bq_loc = (int32_t *)malloc(bq_cap * sizeof(int32_t));
+        }
+
         uint32_t max_c = 64u;
         jb->found = (TwiSeedlessCorridor *)malloc((size_t)max_c * sizeof(TwiSeedlessCorridor));
         if (!et_loc || !bt_loc || !cq_loc || !bq_loc || !jb->found) {
-            free(et_loc); free(bt_loc); free(cq_loc); free(bq_loc);
             free(jb->found); jb->found = NULL; jb->n_found = 0u;
             continue;
         }
@@ -400,8 +433,13 @@ static void twi_mt_tile_worker(int tid, int nth, void *varg) {
         } else {
             jb->n_found = 0u;
         }
-        free(et_loc); free(bt_loc); free(cq_loc); free(bq_loc);
     }
+
+    twilight_engine_b_hbm_free(et_loc, &et_msz);
+    free(bt_loc);
+    twilight_engine_b_hbm_free(cq_loc, &cq_msz);
+    free(bq_loc);
+    twilight_engine_b_tls_cleanup();
 }
 
 static double seq_dinuc_entropy(const u8 *s, uint32_t beg, uint32_t end) {
@@ -627,12 +665,13 @@ static alignel *run_engine_b_seedless_pass(
         return alignList_cur;
     }
 
-    TwiMtTileArg marg = {
-        (const uint8_t *)target->v,
-        (const uint8_t *)query->v,
-        twilight_engine_b_default_corridor_thresh(),
-        jobs, n_jobs
-    };
+    TwiMtTileArg marg;
+    marg.target_v = (const uint8_t *)target->v;
+    marg.query_v  = (const uint8_t *)query->v;
+    marg.thresh   = twilight_engine_b_default_corridor_thresh();
+    marg.jobs     = jobs;
+    marg.n_jobs   = n_jobs;
+    atomic_init(&marg.next_job, 0u);
     int nth = fast_lastz_cli_get_threads();
     if (nth > 1 && n_jobs > 1u) {
         fast_lastz_cli_parallel_run(twi_mt_tile_worker, &marg, nth);

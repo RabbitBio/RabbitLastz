@@ -27,6 +27,8 @@
 #ifndef ARM_SVE2_ENGINE_H
 #define ARM_SVE2_ENGINE_H
 
+#include "twilight_engine_b.h"
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_SVE2)
 #include <arm_sve.h>
 #endif
@@ -2803,10 +2805,12 @@ void fast_lastz_cli_cleanup(void) {
     {
         if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
         gapped_extend_tls_cleanup();
+        twilight_engine_b_tls_cleanup();
     }
 #else
     if (tls_ge_tb) { free_traceback(tls_ge_tb); tls_ge_tb = NULL; tls_ge_tb_bytes = 0; }
     gapped_extend_tls_cleanup();
+    twilight_engine_b_tls_cleanup();
 #endif
     ArmCliEngine *ctx = &g_arm;
     arm_hot_free(ctx->csr_bm,   &ctx->csr_bm_msz);   ctx->csr_bm   = NULL; ctx->csr_bm_cap   = 0u;

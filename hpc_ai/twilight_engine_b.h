@@ -82,6 +82,11 @@ uint32_t twilight_engine_b_tiled_gemm_corridors(
     uint32_t             max_out
 );
 
+// Thread-safe 2 MB HugeTLB HBM allocator (`LASTZ_HBM_NODE=auto|<node_id>`) & TLS cleanup
+void *twilight_engine_b_hbm_alloc(size_t bytes, size_t *out_mmap_sz);
+void  twilight_engine_b_hbm_free(void *ptr, size_t *io_mmap_sz);
+void  twilight_engine_b_tls_cleanup(void);
+
 #ifdef __cplusplus
 }
 #endif
