@@ -18,21 +18,26 @@ static inline uint8_t twi_b_base(uint8_t c, int *is_low) {
     }
 }
 
-uint32_t twilight_extract_seq4_u8(
+uint32_t twilight_extract_seq4_u8_range(
     const uint8_t *seq,
     uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
     uint8_t       *out_x4,
     uint8_t       *out_rep16
 ) {
     const uint32_t n16 = seq_len >> 4;
-    if (n16 == 0u) return 0u;
-    const uint32_t n4  = n16 << 2;
+    if (n16 == 0u || u_beg >= n16 || u_cnt == 0u) return 0u;
+    if (u_beg + u_cnt > n16) u_cnt = n16 - u_beg;
+    const uint32_t m_beg = u_beg << 2;
+    const uint32_t m_cnt = u_cnt << 2;
 
-    memset(out_x4, 0, (size_t)n4 * TWI_B_STEP4_CH);
+    memset(out_x4, 0, (size_t)m_cnt * TWI_B_STEP4_CH);
 
-    for (uint32_t m = 0u; m < n4; m++) {
+    for (uint32_t ml = 0u; ml < m_cnt; ml++) {
+        const uint32_t m = m_beg + ml;
         const int32_t p = (int32_t)(m << 2);
-        uint8_t *dst = out_x4 + (size_t)m * TWI_B_STEP4_CH;
+        uint8_t *dst = out_x4 + (size_t)ml * TWI_B_STEP4_CH;
 
         // 1. Channels 0..31: Exact positional 8-bp 1-hot window [p - 2 .. p + 5]
         for (int r = 0; r < 8; r++) {
@@ -65,7 +70,8 @@ uint32_t twilight_extract_seq4_u8(
     }
 
     // 3. Per-16bp repeat / low-complexity / extreme-homopolymer penalty indicator [0..127]
-    for (uint32_t u = 0u; u < n16; u++) {
+    for (uint32_t ul = 0u; ul < u_cnt; ul++) {
+        const uint32_t u = u_beg + ul;
         int32_t s0 = (int32_t)(u << 4) - 8;
         int32_t e0 = (int32_t)(u << 4) + 24;
         if (s0 < 0) s0 = 0;
@@ -110,8 +116,17 @@ uint32_t twilight_extract_seq4_u8(
             pen += (2.6 - ent) * 48.0;
         }
         int32_t ip = (int32_t)lrint(pen);
-        out_rep16[u] = (uint8_t)(ip < 0 ? 0 : (ip > 127 ? 127 : ip));
+        out_rep16[ul] = (uint8_t)(ip < 0 ? 0 : (ip > 127 ? 127 : ip));
     }
 
-    return n16;
+    return u_cnt;
+}
+
+uint32_t twilight_extract_seq4_u8(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint8_t       *out_x4,
+    uint8_t       *out_rep16
+) {
+    return twilight_extract_seq4_u8_range(seq, seq_len, 0u, seq_len >> 4, out_x4, out_rep16);
 }

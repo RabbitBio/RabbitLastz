@@ -8656,7 +8656,7 @@ strand_done_check_shadow:
 }
 
 int fast_lastz_cli_can_batch_short_queries(const control *p, const seq *query) {
-    if (twilight_hpc_ai_is_enabled()) return 0;
+    if (twilight_hpc_ai_is_active_for_gapped(p)) return 0;
     FastCliEngine *ctx = &g_cli;
     if (!ctx->active || !ctx->use_csr || !ctx->t_cls_ok || ctx->n_t_seeds == 0u) return 0;
     if (ctx->ag_bits > 15u || ctx->ry_bits > 15u) return 0;

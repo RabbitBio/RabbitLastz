@@ -38,6 +38,27 @@ uint32_t twilight_engine_b_encode_query(
     int32_t       *out_bq_s32  // [seq_len/16]
 );
 
+// Exact-halo on-demand local window encoding (`±2` 16-bp tokens = `±8` 4-bp steps = exact receptive field).
+// Outputs `u_cnt` embeddings/biases starting at `u_beg` with 100% bit-exact parity (`max |diff| == 0`)
+// to encoding the entire contig, fitting entirely in L2 cache and enabling zero-overhead `[multiple]` + multi-threading!
+uint32_t twilight_engine_b_encode_target_range(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
+    uint8_t       *out_et_u8,  // [u_cnt * 128]
+    int32_t       *out_bt_s32  // [u_cnt]
+);
+
+uint32_t twilight_engine_b_encode_query_range(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint32_t       v_beg,
+    uint32_t       v_cnt,
+    int8_t        *out_cq_s8,  // [v_cnt * 128]
+    int32_t       *out_bq_s32  // [v_cnt]
+);
+
 // Fused L2-Tiled INT8 GEMM (`M = E_T @ C_Q^T - b_T - b_Q`) + 6-bin Diagonal Hough Corridor Peak Extractor
 // over a Target token range `[u_beg, u_beg + u_cnt)` x Query token range `[v_beg, v_beg + v_cnt)`.
 // Appends up to `max_out` high-scoring non-overlapping seedless corridors (`score >= corridor_thresh`)

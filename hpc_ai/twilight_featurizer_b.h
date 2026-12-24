@@ -22,6 +22,17 @@ uint32_t twilight_extract_seq4_u8(
     uint8_t       *out_rep16  // [seq_len / 16]
 );
 
+// Range-scoped extraction for 16-bp tokens `[u_beg, u_beg + u_cnt)` inside full contig `seq[0..seq_len-1]`.
+// Produces 100% bit-identical features to slicing the full-contig `twilight_extract_seq4_u8` output.
+uint32_t twilight_extract_seq4_u8_range(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
+    uint8_t       *out_x4,    // [4 * u_cnt * 64]
+    uint8_t       *out_rep16  // [u_cnt]
+);
+
 #ifdef __cplusplus
 }
 #endif

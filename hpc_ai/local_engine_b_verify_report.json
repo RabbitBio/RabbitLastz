@@ -1,0 +1,84 @@
+{
+  "test1_exact_halo": {
+    "windows_tested": 13,
+    "max_diff_et": 0,
+    "max_diff_bt": 0,
+    "max_diff_cq": 0,
+    "max_diff_bq": 0
+  },
+  "test2_mt_determinism": {
+    "chr21_t1_s": 14.018,
+    "chr21_t32_s": 4.015,
+    "sha256_match": true,
+    "sha256": "81fd81b8e82e29f41a7d9f138c7971595b3c5527724b261d7d5bb54a97053e27"
+  },
+  "test3_single_vs_multiple": {
+    "single_5chr_default_wall_s": 5.254,
+    "single_5chr_full_wall_s": 35.283,
+    "multi_5x5_full_wall_s": 95.701,
+    "env_var_sha256_identical": true,
+    "hom_pairs_exact_match": 0,
+    "per_chr": {
+      "chr15": {
+        "single_total": 6369,
+        "multi_total": 6363,
+        "single_nr1": 824,
+        "multi_nr1": 819,
+        "single_nr2": 383,
+        "multi_nr2": 386,
+        "exact_line_match": false
+      },
+      "chr19": {
+        "single_total": 4584,
+        "multi_total": 4575,
+        "single_nr1": 678,
+        "multi_nr1": 677,
+        "single_nr2": 360,
+        "multi_nr2": 364,
+        "exact_line_match": false
+      },
+      "chr21": {
+        "single_total": 3091,
+        "multi_total": 3092,
+        "single_nr1": 527,
+        "multi_nr1": 535,
+        "single_nr2": 302,
+        "multi_nr2": 304,
+        "exact_line_match": false
+      },
+      "chr23": {
+        "single_total": 3068,
+        "multi_total": 3062,
+        "single_nr1": 586,
+        "multi_nr1": 586,
+        "single_nr2": 322,
+        "multi_nr2": 325,
+        "exact_line_match": false
+      },
+      "chr24": {
+        "single_total": 3886,
+        "multi_total": 3877,
+        "single_nr1": 695,
+        "multi_nr1": 695,
+        "single_nr2": 253,
+        "multi_nr2": 259,
+        "exact_line_match": false
+      }
+    },
+    "decoy_20pairs_total": 5726,
+    "decoy_20pairs_nr1": 3832,
+    "decoy_20pairs_nr2": 140
+  },
+  "test4_cactus_dropin_2200_2400": {
+    "cactus_base_wall_s": 9.482,
+    "cactus_ai_wall_s": 84.171,
+    "base_hom_aligns": 29783,
+    "ai_hom_aligns": 34263,
+    "ai_hom_nr1": 2826,
+    "ai_hom_nr2": 1655,
+    "base_20decoy_aligns": 8957,
+    "ai_20decoy_aligns": 11401,
+    "ai_20decoy_nr1": 2264,
+    "ai_20decoy_nr2": 179
+  }
+}

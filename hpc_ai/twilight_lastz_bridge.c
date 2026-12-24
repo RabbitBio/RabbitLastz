@@ -12,11 +12,36 @@
 #include <string.h>
 
 static int     g_hpc_ai_enabled   = 0;
+static int     g_hpc_ai_cli_set   = 0;
+static int     g_hpc_ai_env_done  = 0;
 static double  g_hpc_ai_min_prob  = 0.0; // <= 0 => use trained TWI_A_DEFAULT_Q10
 static score   g_hpc_ai_hsp_floor = 1650;
 static int     g_hpc_ai_cal_score = 0;
 
+static void twi_apply_env_once(const control *params) {
+    if (g_hpc_ai_cli_set || g_hpc_ai_env_done) return;
+    g_hpc_ai_env_done = 1;
+    const char *env = getenv("RLZ_HPC_AI");
+    if (!env || env[0] == '\0' || strcmp(env, "0") == 0 || strcmp(env, "off") == 0) return;
+    if (strcmp(env, "full") == 0 || strcmp(env, "1") == 0) {
+        g_hpc_ai_enabled = 3;
+    } else if (strcmp(env, "rescue") == 0) {
+        g_hpc_ai_enabled = 1;
+    } else if (strcmp(env, "cactus") == 0) {
+        if (params != NULL && params->hspThreshold.t == 'S' && params->hspThreshold.s <= 2600) {
+            g_hpc_ai_enabled   = 3;
+            g_hpc_ai_cal_score = 1;
+        }
+    }
+    const char *ep = getenv("RLZ_HPC_AI_MIN_PROB");
+    if (ep && ep[0] != '\0') {
+        double p = atof(ep);
+        if (p > 0.0 && p < 1.0) g_hpc_ai_min_prob = p;
+    }
+}
+
 void twilight_hpc_ai_set_enabled(int enabled, double min_prob) {
+    g_hpc_ai_cli_set = 1;
     if (enabled == 1 && g_hpc_ai_enabled == 3) {
         // Keep `--hpc-ai-full` active when `--hpc-ai-min-prob=<p>` is also supplied
     } else {
@@ -47,19 +72,21 @@ int twilight_hpc_ai_get_calibrate_score(void) {
 }
 
 int twilight_hpc_ai_should_lower_hsp(const control *params) {
+    twi_apply_env_once(params);
     if (!g_hpc_ai_enabled || g_hpc_ai_enabled == 4 || params == NULL) return 0;
     if (!params->gappedExtend) return 0;
     if (params->hspThreshold.t != 'S') return 0;
     if (params->hspThreshold.s <= g_hpc_ai_hsp_floor) return 0;
-    if (params->searchLimit > 0 || params->numBestHsps > 0) return 0;
+    if (params->searchLimit > 0) return 0;
     return 1;
 }
 
 int twilight_hpc_ai_is_active_for_gapped(const control *params) {
+    twi_apply_env_once(params);
     if (!g_hpc_ai_enabled || params == NULL) return 0;
     if (!params->gappedExtend) return 0;
     if (params->hspThreshold.t != 'S') return 0;
-    if (params->searchLimit > 0 || params->numBestHsps > 0) return 0;
+    if (params->searchLimit > 0) return 0;
     return 1;
 }
 
@@ -254,23 +281,31 @@ static alignel *weave_align_lists_deterministic(alignel *main_list, alignel *twi
 
 // ============================================================================
 // Pass 3: Engine B (16 MB L2-Resident CodonMotifEncoder-INT8 + Tiled INT8 GEMM)
-// Discovers 0-seed distant-homology corridors in unaligned syntenic gaps & blind <=1.2 Mbp Cactus chunks!
+// Discovers 0-seed distant-homology corridors in unaligned syntenic gaps (single-contig & `[multiple]`)
+// using exact-halo on-demand local window encoding (`±2` 16-bp tokens = 100% bit-identical to full contig).
 // ============================================================================
 typedef struct {
-    uint32_t tb, te;
-    uint32_t qb, qe;
+    uint32_t t_pid, q_pid;
+    uint32_t t_off, t_clen;
+    uint32_t q_off, q_clen;
+    uint32_t tb, te; // 0-based local within contig
+    uint32_t qb, qe; // 0-based local within contig
     score    s;
 } TwiSynBox;
 
 static int cmp_syn_box(const void *pa, const void *pb) {
     const TwiSynBox *a = (const TwiSynBox *)pa;
     const TwiSynBox *b = (const TwiSynBox *)pb;
+    if (a->t_pid != b->t_pid) return (a->t_pid < b->t_pid) ? -1 : 1;
+    if (a->q_pid != b->q_pid) return (a->q_pid < b->q_pid) ? -1 : 1;
     if (a->tb != b->tb) return (a->tb < b->tb) ? -1 : 1;
     if (a->qb != b->qb) return (a->qb < b->qb) ? -1 : 1;
     return (a->s > b->s) ? -1 : ((a->s < b->s) ? 1 : 0);
 }
 
 typedef struct {
+    uint32_t t_off, t_clen;
+    uint32_t q_off, q_clen;
     uint32_t u_beg, u_cnt;
     uint32_t v_beg, v_cnt;
     TwiSeedlessCorridor *found;
@@ -278,10 +313,8 @@ typedef struct {
 } TwiTileJob;
 
 typedef struct {
-    const uint8_t *et_u8;
-    const int32_t *bt_s32;
-    const int8_t  *cq_s8;
-    const int32_t *bq_s32;
+    const uint8_t *target_v;
+    const uint8_t *query_v;
     int32_t        thresh;
     TwiTileJob    *jobs;
     uint32_t       n_jobs;
@@ -291,14 +324,39 @@ static void twi_mt_tile_worker(int tid, int nth, void *varg) {
     TwiMtTileArg *arg = (TwiMtTileArg *)varg;
     for (uint32_t j = (uint32_t)tid; j < arg->n_jobs; j += (uint32_t)nth) {
         TwiTileJob *jb = &arg->jobs[j];
+        uint8_t *et_loc = (uint8_t *)malloc((size_t)jb->u_cnt * 128);
+        int32_t *bt_loc = (int32_t *)malloc((size_t)jb->u_cnt * sizeof(int32_t));
+        int8_t  *cq_loc = (int8_t  *)malloc((size_t)jb->v_cnt * 128);
+        int32_t *bq_loc = (int32_t *)malloc((size_t)jb->v_cnt * sizeof(int32_t));
         uint32_t max_c = 64u;
         jb->found = (TwiSeedlessCorridor *)malloc((size_t)max_c * sizeof(TwiSeedlessCorridor));
-        if (!jb->found) { jb->n_found = 0u; continue; }
-        jb->n_found = twilight_engine_b_tiled_gemm_corridors(
-            arg->et_u8, arg->bt_s32, jb->u_beg, jb->u_cnt,
-            arg->cq_s8, arg->bq_s32, jb->v_beg, jb->v_cnt,
-            arg->thresh, jb->found, max_c
+        if (!et_loc || !bt_loc || !cq_loc || !bq_loc || !jb->found) {
+            free(et_loc); free(bt_loc); free(cq_loc); free(bq_loc);
+            free(jb->found); jb->found = NULL; jb->n_found = 0u;
+            continue;
+        }
+        uint32_t gt = twilight_engine_b_encode_target_range(
+            arg->target_v + jb->t_off, jb->t_clen, jb->u_beg, jb->u_cnt, et_loc, bt_loc
         );
+        uint32_t gq = twilight_engine_b_encode_query_range(
+            arg->query_v + jb->q_off, jb->q_clen, jb->v_beg, jb->v_cnt, cq_loc, bq_loc
+        );
+        if (gt >= 6u && gq >= 8u) {
+            jb->n_found = twilight_engine_b_tiled_gemm_corridors(
+                et_loc, bt_loc, 0u, gt,
+                cq_loc, bq_loc, 0u, gq,
+                arg->thresh, jb->found, max_c
+            );
+            const uint32_t base_tb = jb->t_off + (jb->u_beg << 4);
+            const uint32_t base_qb = jb->q_off + (jb->v_beg << 4);
+            for (uint32_t c = 0u; c < jb->n_found; c++) {
+                jb->found[c].tb += base_tb;
+                jb->found[c].qb += base_qb;
+            }
+        } else {
+            jb->n_found = 0u;
+        }
+        free(et_loc); free(bt_loc); free(cq_loc); free(bq_loc);
     }
 }
 
@@ -352,41 +410,46 @@ static alignel *run_engine_b_seedless_pass(
     tback     *traceback,
     u64        maxPairedBases
 ) {
-    // Support single-contig & syntenic pairs (for [multiple], scan single-contig pairs or per-contig gaps)
-    if (target->partition.p != NULL || query->partition.p != NULL) {
-        return alignList_cur;
-    }
-    const uint32_t t_len = (uint32_t)target->len;
-    const uint32_t q_len = (uint32_t)query->len;
-    const uint32_t n16_t = t_len >> 4;
-    const uint32_t n16_q = q_len >> 4;
-    if (n16_t < 8u || n16_q < 8u) return alignList_cur;
     const score main_gap_s = (params->gappedThreshold.t == 'S') ? params->gappedThreshold.s : params->hspThreshold.s;
 
-    // Collect scan rectangles:
-    //   - If g_hpc_ai_enabled == 4 (`--hpc-ai-seedless-only`) and chunk <= 1.25 Mbp x 1.25 Mbp: full blind L2-tiled Cactus chunk scan!
-    //   - In `--hpc-ai-full` (mode 3): require a genuine >=3-anchor high-confidence (`s >= main_gap_s`, non-rescued Pass-1)
-    //     monotonic collinear chain, and only scan syntenic gaps <= 96 Kbp along that chain!
+    // Collect scan rectangles per (target_partition, query_partition):
+    //   - If g_hpc_ai_enabled == 4 (`--hpc-ai-seedless-only`) and single chunk <= 1.25 Mbp x 1.25 Mbp: full blind scan!
+    //   - In `--hpc-ai-full` (mode 3): works seamlessly for BOTH single-contig AND `[multiple]` multi-FASTA chunks!
+    //     Requires a genuine >=3-anchor Pass-1 high-confidence (`s >= main_gap_s`) collinear chain within the same
+    //     `(target_contig, query_contig)` pair (skipping tiny <5 Kbp trim fragments), scanning gaps <= 96 Kbp with
+    //     exact-halo on-demand local window encoding (`100%` bit-identical to full-contig encoding!).
     uint32_t job_cap = 256u, n_jobs = 0u;
     TwiTileJob *jobs = (TwiTileJob *)calloc(job_cap, sizeof(TwiTileJob));
     if (!jobs) return alignList_cur;
 
     if (alignList_cur == NULL) {
-        if (g_hpc_ai_enabled == 4 && t_len <= 1250000u && q_len <= 1250000u) {
-            const uint32_t strip = 512u;
-            for (uint32_t u0 = 0u; u0 < n16_t; u0 += strip) {
-                uint32_t uc = (u0 + strip + 7u <= n16_t) ? (strip + 7u) : (n16_t - u0);
-                if (uc < 6u) break;
-                if (n_jobs == job_cap) {
-                    job_cap <<= 1;
-                    jobs = (TwiTileJob *)realloc(jobs, (size_t)job_cap * sizeof(TwiTileJob));
+        if (g_hpc_ai_enabled == 4 &&
+            target->partition.p == NULL && query->partition.p == NULL &&
+            target->len <= 1250000u && query->len <= 1250000u) {
+            const uint32_t t_clen = (uint32_t)target->len;
+            const uint32_t q_clen = (uint32_t)query->len;
+            const uint32_t n16_t = t_clen >> 4;
+            const uint32_t n16_q = q_clen >> 4;
+            if (n16_t >= 8u && n16_q >= 8u) {
+                const uint32_t strip = 512u;
+                for (uint32_t u0 = 0u; u0 < n16_t; u0 += strip) {
+                    uint32_t uc = (u0 + strip + 7u <= n16_t) ? (strip + 7u) : (n16_t - u0);
+                    if (uc < 6u) break;
+                    if (n_jobs == job_cap) {
+                        job_cap <<= 1;
+                        jobs = (TwiTileJob *)realloc(jobs, (size_t)job_cap * sizeof(TwiTileJob));
+                    }
+                    memset(&jobs[n_jobs], 0, sizeof(TwiTileJob));
+                    jobs[n_jobs].t_off  = 0u;
+                    jobs[n_jobs].t_clen = t_clen;
+                    jobs[n_jobs].q_off  = 0u;
+                    jobs[n_jobs].q_clen = q_clen;
+                    jobs[n_jobs].u_beg  = u0;
+                    jobs[n_jobs].u_cnt  = uc;
+                    jobs[n_jobs].v_beg  = 0u;
+                    jobs[n_jobs].v_cnt  = n16_q;
+                    n_jobs++;
                 }
-                memset(&jobs[n_jobs], 0, sizeof(TwiTileJob));
-                jobs[n_jobs].u_beg = u0;
-                jobs[n_jobs].u_cnt = uc;
-                jobs[n_jobs].v_beg = 0u;
-                jobs[n_jobs].v_cnt = n16_q;
-                n_jobs++;
             }
         }
     } else {
@@ -398,77 +461,116 @@ static alignel *run_engine_b_seedless_pass(
             for (const alignel *a = alignList_cur; a != NULL; a = a->next) {
                 // Only Pass-1 main-path high-confidence anchors (`nr` bits unset and `s >= main_gap_s`) can anchor syntenic gaps!
                 if ((a->hspId & ((1ULL << 63) | (1ULL << 62))) != 0ULL) continue;
-                uint32_t tb = (a->beg1 > 0u) ? (uint32_t)(a->beg1 - 1u) : 0u;
-                uint32_t te = (uint32_t)a->end1;
-                uint32_t qb = (a->beg2 > 0u) ? (uint32_t)(a->beg2 - 1u) : 0u;
-                uint32_t qe = (uint32_t)a->end2;
-                if (te > tb && qe > qb && a->s >= main_gap_s) {
-                    boxes[k].tb = tb; boxes[k].te = te;
-                    boxes[k].qb = qb; boxes[k].qe = qe;
-                    boxes[k].s  = a->s;
-                    k++;
-                }
+                if (a->s < main_gap_s) continue;
+                uint32_t g_tb = (a->beg1 > 0u) ? (uint32_t)(a->beg1 - 1u) : 0u;
+                uint32_t g_te = (uint32_t)a->end1;
+                uint32_t g_qb = (a->beg2 > 0u) ? (uint32_t)(a->beg2 - 1u) : 0u;
+                uint32_t g_qe = (uint32_t)a->end2;
+                if (g_te <= g_tb || g_qe <= g_qb) continue;
+
+                uint32_t t_off = 0u, t_clen = 0u, q_off = 0u, q_clen = 0u;
+                uint32_t t_pid = find_seq_pid(target, (unspos)g_tb, &t_off, &t_clen);
+                uint32_t q_pid = find_seq_pid(query,  (unspos)g_qb, &q_off, &q_clen);
+                if (t_clen < 5000u || q_clen < 5000u) continue;
+                if (g_tb < t_off || g_te > t_off + t_clen || g_qb < q_off || g_qe > q_off + q_clen) continue;
+
+                boxes[k].t_pid  = t_pid;
+                boxes[k].q_pid  = q_pid;
+                boxes[k].t_off  = t_off;
+                boxes[k].t_clen = t_clen;
+                boxes[k].q_off  = q_off;
+                boxes[k].q_clen = q_clen;
+                boxes[k].tb     = g_tb - t_off;
+                boxes[k].te     = g_te - t_off;
+                boxes[k].qb     = g_qb - q_off;
+                boxes[k].qe     = g_qe - q_off;
+                boxes[k].s      = a->s;
+                k++;
             }
             if (k >= 3u) {
                 qsort(boxes, k, sizeof(TwiSynBox), cmp_syn_box);
-                // Extract locally collinear gap pairs (`64 bp .. 98,304 bp`) backed by >=3 collinear main-path anchors!
-                for (uint32_t i = 0u; i < k; i++) {
-                    for (uint32_t j = i + 1u; j < k && j <= i + 12u; j++) {
-                        if (boxes[j].tb < boxes[i].te + 64u) continue;
-                        if (boxes[j].qb < boxes[i].qe + 64u) continue;
-                        uint32_t dt = boxes[j].tb - boxes[i].te;
-                        uint32_t dq = boxes[j].qb - boxes[i].qe;
-                        if (dt <= 98304u && dq <= 98304u && dt <= 3u * dq + 2048u && dq <= 3u * dt + 2048u) {
-                            // Verify a 3rd collinear anchor exists either upstream of `i` or downstream of `j` within 300 Kbp
-                            int has_third = 0;
-                            for (uint32_t m = (i > 24u ? i - 24u : 0u); m < i; m++) {
-                                if (boxes[m].te <= boxes[i].tb + 64u && boxes[m].qe <= boxes[i].qb + 64u) {
-                                    int64_t g_t = (int64_t)boxes[i].tb - (int64_t)boxes[m].te;
-                                    int64_t g_q = (int64_t)boxes[i].qb - (int64_t)boxes[m].qe;
-                                    int64_t dd  = g_t - g_q;
-                                    if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
-                                        has_third = 1;
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!has_third) {
-                                uint32_t m_hi = (j + 25u < k) ? (j + 25u) : k;
-                                for (uint32_t m = j + 1u; m < m_hi; m++) {
-                                    if (boxes[j].te <= boxes[m].tb + 64u && boxes[j].qe <= boxes[m].qb + 64u) {
-                                        int64_t g_t = (int64_t)boxes[m].tb - (int64_t)boxes[j].te;
-                                        int64_t g_q = (int64_t)boxes[m].qb - (int64_t)boxes[j].qe;
-                                        int64_t dd  = g_t - g_q;
-                                        if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
-                                            has_third = 1;
-                                            break;
+                uint32_t grp_beg = 0u;
+                while (grp_beg < k) {
+                    uint32_t grp_end = grp_beg + 1u;
+                    while (grp_end < k &&
+                           boxes[grp_end].t_pid == boxes[grp_beg].t_pid &&
+                           boxes[grp_end].q_pid == boxes[grp_beg].q_pid) {
+                        grp_end++;
+                    }
+                    const uint32_t n_grp = grp_end - grp_beg;
+                    if (n_grp >= 3u) {
+                        const TwiSynBox *gb = boxes + grp_beg;
+                        const uint32_t t_off  = gb[0].t_off;
+                        const uint32_t t_clen = gb[0].t_clen;
+                        const uint32_t q_off  = gb[0].q_off;
+                        const uint32_t q_clen = gb[0].q_clen;
+                        const uint32_t n16_t  = t_clen >> 4;
+                        const uint32_t n16_q  = q_clen >> 4;
+
+                        // Extract locally collinear gap pairs (`64 bp .. 98,304 bp`) backed by >=3 collinear main-path anchors!
+                        for (uint32_t i = 0u; i < n_grp; i++) {
+                            for (uint32_t j = i + 1u; j < n_grp && j <= i + 12u; j++) {
+                                if (gb[j].tb < gb[i].te + 64u) continue;
+                                if (gb[j].qb < gb[i].qe + 64u) continue;
+                                uint32_t dt = gb[j].tb - gb[i].te;
+                                uint32_t dq = gb[j].qb - gb[i].qe;
+                                if (dt <= 98304u && dq <= 98304u && dt <= 3u * dq + 2048u && dq <= 3u * dt + 2048u) {
+                                    int has_third = 0;
+                                    for (uint32_t m = (i > 24u ? i - 24u : 0u); m < i; m++) {
+                                        if (gb[m].te <= gb[i].tb + 64u && gb[m].qe <= gb[i].qb + 64u) {
+                                            int64_t g_t = (int64_t)gb[i].tb - (int64_t)gb[m].te;
+                                            int64_t g_q = (int64_t)gb[i].qb - (int64_t)gb[m].qe;
+                                            int64_t dd  = g_t - g_q;
+                                            if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
+                                                has_third = 1;
+                                                break;
+                                            }
                                         }
                                     }
-                                }
-                            }
-                            if (!has_third) continue;
+                                    if (!has_third) {
+                                        uint32_t m_hi = (j + 25u < n_grp) ? (j + 25u) : n_grp;
+                                        for (uint32_t m = j + 1u; m < m_hi; m++) {
+                                            if (gb[j].te <= gb[m].tb + 64u && gb[j].qe <= gb[m].qb + 64u) {
+                                                int64_t g_t = (int64_t)gb[m].tb - (int64_t)gb[j].te;
+                                                int64_t g_q = (int64_t)gb[m].qb - (int64_t)gb[j].qe;
+                                                int64_t dd  = g_t - g_q;
+                                                if (g_t <= 300000 && g_q <= 300000 && dd >= -49152 && dd <= 49152) {
+                                                    has_third = 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (!has_third) continue;
 
-                            uint32_t ub = (boxes[i].te > 32u) ? ((boxes[i].te - 32u) >> 4) : 0u;
-                            uint32_t ue = ((boxes[j].tb + 48u) >> 4);
-                            if (ue > n16_t) ue = n16_t;
-                            uint32_t vb = (boxes[i].qe > 32u) ? ((boxes[i].qe - 32u) >> 4) : 0u;
-                            uint32_t ve = ((boxes[j].qb + 48u) >> 4);
-                            if (ve > n16_q) ve = n16_q;
-                            if (ue > ub + 6u && ve > vb + 8u) {
-                                if (n_jobs == job_cap) {
-                                    job_cap <<= 1;
-                                    jobs = (TwiTileJob *)realloc(jobs, (size_t)job_cap * sizeof(TwiTileJob));
+                                    uint32_t ub = (gb[i].te > 32u) ? ((gb[i].te - 32u) >> 4) : 0u;
+                                    uint32_t ue = ((gb[j].tb + 48u) >> 4);
+                                    if (ue > n16_t) ue = n16_t;
+                                    uint32_t vb = (gb[i].qe > 32u) ? ((gb[i].qe - 32u) >> 4) : 0u;
+                                    uint32_t ve = ((gb[j].qb + 48u) >> 4);
+                                    if (ve > n16_q) ve = n16_q;
+                                    if (ue > ub + 6u && ve > vb + 8u) {
+                                        if (n_jobs == job_cap) {
+                                            job_cap <<= 1;
+                                            jobs = (TwiTileJob *)realloc(jobs, (size_t)job_cap * sizeof(TwiTileJob));
+                                        }
+                                        memset(&jobs[n_jobs], 0, sizeof(TwiTileJob));
+                                        jobs[n_jobs].t_off  = t_off;
+                                        jobs[n_jobs].t_clen = t_clen;
+                                        jobs[n_jobs].q_off  = q_off;
+                                        jobs[n_jobs].q_clen = q_clen;
+                                        jobs[n_jobs].u_beg  = ub;
+                                        jobs[n_jobs].u_cnt  = ue - ub;
+                                        jobs[n_jobs].v_beg  = vb;
+                                        jobs[n_jobs].v_cnt  = ve - vb;
+                                        n_jobs++;
+                                    }
+                                    break;
                                 }
-                                memset(&jobs[n_jobs], 0, sizeof(TwiTileJob));
-                                jobs[n_jobs].u_beg = ub;
-                                jobs[n_jobs].u_cnt = ue - ub;
-                                jobs[n_jobs].v_beg = vb;
-                                jobs[n_jobs].v_cnt = ve - vb;
-                                n_jobs++;
                             }
-                            break;
                         }
                     }
+                    grp_beg = grp_end;
                 }
             }
             free(boxes);
@@ -480,20 +582,9 @@ static alignel *run_engine_b_seedless_pass(
         return alignList_cur;
     }
 
-    uint8_t *et_u8  = (uint8_t *)malloc((size_t)n16_t * 128);
-    int32_t *bt_s32 = (int32_t *)malloc((size_t)n16_t * sizeof(int32_t));
-    int8_t  *cq_s8  = (int8_t  *)malloc((size_t)n16_q * 128);
-    int32_t *bq_s32 = (int32_t *)malloc((size_t)n16_q * sizeof(int32_t));
-    if (!et_u8 || !bt_s32 || !cq_s8 || !bq_s32) {
-        free(et_u8); free(bt_s32); free(cq_s8); free(bq_s32); free(jobs);
-        return alignList_cur;
-    }
-
-    twilight_engine_b_encode_target((const uint8_t *)target->v, t_len, et_u8, bt_s32);
-    twilight_engine_b_encode_query ((const uint8_t *)query->v,  q_len, cq_s8, bq_s32);
-
     TwiMtTileArg marg = {
-        et_u8, bt_s32, cq_s8, bq_s32,
+        (const uint8_t *)target->v,
+        (const uint8_t *)query->v,
         twilight_engine_b_default_corridor_thresh(),
         jobs, n_jobs
     };
@@ -503,8 +594,6 @@ static alignel *run_engine_b_seedless_pass(
     } else {
         twi_mt_tile_worker(0, 1, &marg);
     }
-
-    free(et_u8); free(bt_s32); free(cq_s8); free(bq_s32);
 
     TwiIv2D *cur_t_ivs = NULL;
     uint32_t n_cur_ivs = build_align_boxes_2d(alignList_cur, &cur_t_ivs);
@@ -521,9 +610,12 @@ static alignel *run_engine_b_seedless_pass(
     segtable *b_st = new_segment_table(tot_corr + 16u, 0u);
     b_st->haveScores = true;
     for (uint32_t j = 0u; j < n_jobs; j++) {
+        const uint32_t t_end_lim = jobs[j].t_off + jobs[j].t_clen;
+        const uint32_t q_end_lim = jobs[j].q_off + jobs[j].q_clen;
         for (uint32_t c = 0u; c < jobs[j].n_found; c++) {
             const TwiSeedlessCorridor *cr = &jobs[j].found[c];
-            if (cr->tb + cr->len_bp > t_len || cr->qb + cr->len_bp > q_len) continue;
+            if (cr->tb < jobs[j].t_off || cr->tb + cr->len_bp > t_end_lim) continue;
+            if (cr->qb < jobs[j].q_off || cr->qb + cr->len_bp > q_end_lim) continue;
             if (is_covered_2d_50pct(cur_t_ivs, n_cur_ivs, cr->tb, cr->tb + cr->len_bp, cr->qb, cr->qb + cr->len_bp)) continue;
             b_st = add_segment(b_st, cr->tb, cr->qb, cr->len_bp, 1650, 0, 0ULL);
         }
@@ -633,6 +725,13 @@ alignel *twilight_hpc_ai_gapped_extend_strand(
             if (sg->s >= main_hsp_s) {
                 main_st = add_segment(main_st, sg->pos1, sg->pos2, sg->length, sg->s, sg->id, sg->hspId);
             }
+        }
+        if (params->numBestHsps > 0u && main_st->len > params->numBestHsps) {
+            sort_segments(main_st, qSegmentsByDecreasingScore);
+            score cutoff = main_st->seg[params->numBestHsps - 1u].s;
+            u32 keep = params->numBestHsps;
+            while (keep < main_st->len && main_st->seg[keep].s >= cutoff) keep++;
+            main_st->len = keep;
         }
         if (params->mergeAnchors) {
             merge_segments(main_st);

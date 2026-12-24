@@ -908,6 +908,7 @@ static int sq_can_parallel_replay
 	if (applyChore || (targCensus != NULL) || (statsF != NULL)) return 0;
 	if ((currParams->anchorsFile != NULL) || currParams->hspImmediate || !currParams->gappedExtend) return 0;
 	if (currParams->mergeAnchors || currParams->chain || hspsAreAdaptive) return 0;
+	if (twilight_hpc_ai_is_active_for_gapped (currParams)) return 0;
 	if (collectHspsFromBoth && collectHspsSeparately) return 0;
 	if ((currParams->hspThreshold.t != 'S') || (currParams->gappedThreshold.t != 'S')) return 0;
 	if ((currParams->searchLimit > 0) || (currParams->innerThreshold > 0)) return 0;
@@ -1780,7 +1781,8 @@ next_target:
 	hspsAreAdaptive = (currParams->hspThreshold.t != 'S');
 	collectHspsFromBoth = hspsAreAdaptive
 	                   || (currParams->searchLimit > 0)
-	                   || (currParams->numBestHsps > 0);
+	                   || ((currParams->numBestHsps > 0)
+	                       && (!twilight_hpc_ai_is_active_for_gapped (currParams)));
 
 	collectHspsSeparately = false;
 	if (collectHspsFromBoth)
@@ -2210,7 +2212,7 @@ batch_next_query_file:
 		 && (!dbgSortAnchorsByDiag)
 		 && (!dbgDumpQuerySequence2)
 		 && (currParams->verbosity == 0)
-		 && (!twilight_hpc_ai_is_enabled ()))
+		 && (!twilight_hpc_ai_is_active_for_gapped (currParams)))
 			{
 			if (run_parallel_both_strands (target, targetRev, targPositions, query,
 			                               coverageLimit, hitProc, voidHitProcInfo,
@@ -2235,7 +2237,8 @@ batch_next_query_file:
 
 		if (!collectHspsFromBoth)
 			{
-			if (currParams->numBestHsps > 0)
+			if ((currParams->numBestHsps > 0)
+			 && (!twilight_hpc_ai_is_active_for_gapped (currParams)))
 				{
 				originalNumAnchors = anchors->len;
 				choose_best_anchors (currParams->numBestHsps);
@@ -2301,7 +2304,8 @@ batch_next_query_file:
 			// (the choice is made on the combined HSPs from both strands,
 			// because collectHspsFromBoth and collectHspsSeparately are true)
 
-			if (currParams->numBestHsps > 0)
+			if ((currParams->numBestHsps > 0)
+			 && (!twilight_hpc_ai_is_active_for_gapped (currParams)))
 				{
 				originalNumAnchors = anchors->len;
 				choose_best_anchors (currParams->numBestHsps);
@@ -4610,6 +4614,8 @@ void split_anchors (int id)
 		}
 
 	split_segment_table (anchors, id, &secondaryAnchors);
+	if (twilight_hpc_ai_is_active_for_gapped (currParams))
+		secondaryAnchors->haveScores = anchors->haveScores;
 
 	//printf ("\nanchors:\n");
 	//dump_segments (stdout, anchors, NULL, NULL);

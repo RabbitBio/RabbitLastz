@@ -214,78 +214,91 @@ static void build_b_im2col_k3(const uint8_t *src, int L, int C, int d, uint8_t *
     }
 }
 
-static uint32_t encode_raw_u8(
+static uint32_t encode_window_raw_u8(
     const uint8_t *seq,
     uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
     uint8_t       *out_e_u8,
     uint8_t       *out_rep16
 ) {
-    const uint32_t n16 = seq_len >> 4;
-    if (n16 == 0u) return 0u;
-    const uint32_t n4  = n16 << 2;
+    const uint32_t n16_tot = seq_len >> 4;
+    if (n16_tot == 0u || u_beg >= n16_tot || u_cnt == 0u) return 0u;
+    if (u_beg + u_cnt > n16_tot) u_cnt = n16_tot - u_beg;
 
 #if defined(__ARM_FEATURE_SME) || defined(__AVX512VNNI__)
     pthread_once(&g_twi_b_once, twi_b_init_packed);
 #endif
 
-    uint8_t *x4 = (uint8_t *)malloc((size_t)n4 * 64);
-    uint8_t *h  = (uint8_t *)malloc((size_t)n4 * 64);
-    uint8_t *z  = (uint8_t *)malloc((size_t)n4 * 192);
-    uint8_t *dl = (uint8_t *)malloc((size_t)n4 * 64);
-    if (!x4 || !h || !z || !dl) {
-        free(x4); free(h); free(z); free(dl);
+    // Total receptive field of stem(d=1) + blk0(d=1) + blk1(d=2) + blk2(d=4) is 8 4-bp steps = 2 16-bp tokens!
+    // Padding by min(2, dist_to_boundary) on both ends gives 100% mathematical bit-identity to full-contig encoding!
+    const uint32_t pad_beg = (u_beg >= 2u) ? (u_beg - 2u) : 0u;
+    const uint32_t pad_end = (u_beg + u_cnt + 2u <= n16_tot) ? (u_beg + u_cnt + 2u) : n16_tot;
+    const uint32_t pad_n16 = pad_end - pad_beg;
+    const uint32_t pad_n4  = pad_n16 << 2;
+    const uint32_t left_skip_16 = u_beg - pad_beg;
+
+    uint8_t *x4      = (uint8_t *)malloc((size_t)pad_n4 * 64);
+    uint8_t *h       = (uint8_t *)malloc((size_t)pad_n4 * 64);
+    uint8_t *z       = (uint8_t *)malloc((size_t)pad_n4 * 192);
+    uint8_t *dl      = (uint8_t *)malloc((size_t)pad_n4 * 64);
+    uint8_t *rep_pad = (uint8_t *)malloc((size_t)pad_n16);
+    if (!x4 || !h || !z || !dl || !rep_pad) {
+        free(x4); free(h); free(z); free(dl); free(rep_pad);
         return 0u;
     }
 
-    twilight_extract_seq4_u8(seq, seq_len, x4, out_rep16);
+    twilight_extract_seq4_u8_range(seq, seq_len, pad_beg, pad_n16, x4, rep_pad);
 
-    // Process in L2-friendly chunks of 2048 4-bp steps (= 512 16-bp tokens = 8,192 bp) with halo
-    // Wait: full sequence `im2col` on `n4` ensures 100% exact boundary parity across arbitrary lengths!
-    build_b_im2col_k3(x4, (int)n4, 64, 1, z);
+    build_b_im2col_k3(x4, (int)pad_n4, 64, 1, z);
 #if defined(__AVX512VNNI__)
-    gemm_b_vnni(z, (int)n4, 192, 4, &g_pkb_stem[0][0], g_twi_b_stem_b, 9, h);
+    gemm_b_vnni(z, (int)pad_n4, 192, 4, &g_pkb_stem[0][0], g_twi_b_stem_b, 9, h);
     const int dils[3] = { 1, 2, 4 };
     const int8_t (*bpks[3])[64] = { &g_pkb_blk0[0][0], &g_pkb_blk1[0][0], &g_pkb_blk2[0][0] };
     const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
     for (int bi = 0; bi < 3; bi++) {
-        build_b_im2col_k3(h, (int)n4, 64, dils[bi], z);
-        gemm_b_vnni(z, (int)n4, 192, 4, bpks[bi], bbs[bi], 9, dl);
-        for (size_t i = 0; i < (size_t)n4 * 64; i++) {
+        build_b_im2col_k3(h, (int)pad_n4, 64, dils[bi], z);
+        gemm_b_vnni(z, (int)pad_n4, 192, 4, bpks[bi], bbs[bi], 9, dl);
+        for (size_t i = 0; i < (size_t)pad_n4 * 64; i++) {
             h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
         }
     }
-    gemm_b_vnni(h, (int)n16, 256, 8, &g_pkb_proj[0][0], g_twi_b_proj_b, 9, out_e_u8);
+    gemm_b_vnni(h + (size_t)(left_skip_16 << 2) * 64, (int)u_cnt, 256, 8, &g_pkb_proj[0][0], g_twi_b_proj_b, 9, out_e_u8);
 #else
-    gemm_b_scalar(z, (int)n4, 192, 64, g_twi_b_stem_w, g_twi_b_stem_b, 9, h);
+    gemm_b_scalar(z, (int)pad_n4, 192, 64, g_twi_b_stem_w, g_twi_b_stem_b, 9, h);
     const int dils[3] = { 1, 2, 4 };
     const int8_t  *bws[3] = { g_twi_b_blk0_w, g_twi_b_blk1_w, g_twi_b_blk2_w };
     const int32_t *bbs[3] = { g_twi_b_blk0_b, g_twi_b_blk1_b, g_twi_b_blk2_b };
     for (int bi = 0; bi < 3; bi++) {
-        build_b_im2col_k3(h, (int)n4, 64, dils[bi], z);
-        gemm_b_scalar(z, (int)n4, 192, 64, bws[bi], bbs[bi], 9, dl);
-        for (size_t i = 0; i < (size_t)n4 * 64; i++) {
+        build_b_im2col_k3(h, (int)pad_n4, 64, dils[bi], z);
+        gemm_b_scalar(z, (int)pad_n4, 192, 64, bws[bi], bbs[bi], 9, dl);
+        for (size_t i = 0; i < (size_t)pad_n4 * 64; i++) {
             h[i] = (uint8_t)twi_b_clamp_u7((int32_t)h[i] + (int32_t)dl[i] - 16);
         }
     }
-    gemm_b_scalar(h, (int)n16, 256, 128, g_twi_b_proj_w, g_twi_b_proj_b, 9, out_e_u8);
+    gemm_b_scalar(h + (size_t)(left_skip_16 << 2) * 64, (int)u_cnt, 256, 128, g_twi_b_proj_w, g_twi_b_proj_b, 9, out_e_u8);
 #endif
+    memcpy(out_rep16, rep_pad + left_skip_16, (size_t)u_cnt);
 
-    free(x4); free(h); free(z); free(dl);
-    return n16;
+    free(x4); free(h); free(z); free(dl); free(rep_pad);
+    return u_cnt;
 }
 
-uint32_t twilight_engine_b_encode_target(
+uint32_t twilight_engine_b_encode_target_range(
     const uint8_t *seq,
     uint32_t       seq_len,
+    uint32_t       u_beg,
+    uint32_t       u_cnt,
     uint8_t       *out_et_u8,
     int32_t       *out_bt_s32
 ) {
-    const uint32_t n16 = seq_len >> 4;
-    if (n16 == 0u) return 0u;
-    uint8_t *rep = (uint8_t *)malloc(n16);
+    const uint32_t n16_tot = seq_len >> 4;
+    if (n16_tot == 0u || u_beg >= n16_tot || u_cnt == 0u) return 0u;
+    if (u_beg + u_cnt > n16_tot) u_cnt = n16_tot - u_beg;
+    uint8_t *rep = (uint8_t *)malloc(u_cnt);
     if (!rep) return 0u;
-    encode_raw_u8(seq, seq_len, out_et_u8, rep);
-    for (uint32_t u = 0u; u < n16; u++) {
+    uint32_t got = encode_window_raw_u8(seq, seq_len, u_beg, u_cnt, out_et_u8, rep);
+    for (uint32_t u = 0u; u < got; u++) {
         const uint8_t *er = out_et_u8 + (size_t)u * 128;
         int32_t sq = 0;
         for (int c = 0; c < 128; c++) {
@@ -295,25 +308,28 @@ uint32_t twilight_engine_b_encode_target(
         out_bt_s32[u] = ((TWI_B_GAMMA_Q6 * sq) >> 6) + TWI_B_REP_PEN_SCALE * (int32_t)rep[u];
     }
     free(rep);
-    return n16;
+    return got;
 }
 
-uint32_t twilight_engine_b_encode_query(
+uint32_t twilight_engine_b_encode_query_range(
     const uint8_t *seq,
     uint32_t       seq_len,
+    uint32_t       v_beg,
+    uint32_t       v_cnt,
     int8_t        *out_cq_s8,
     int32_t       *out_bq_s32
 ) {
-    const uint32_t n16 = seq_len >> 4;
-    if (n16 == 0u) return 0u;
-    uint8_t *eq_u8 = (uint8_t *)malloc((size_t)n16 * 128);
-    uint8_t *rep   = (uint8_t *)malloc(n16);
+    const uint32_t n16_tot = seq_len >> 4;
+    if (n16_tot == 0u || v_beg >= n16_tot || v_cnt == 0u) return 0u;
+    if (v_beg + v_cnt > n16_tot) v_cnt = n16_tot - v_beg;
+    uint8_t *eq_u8 = (uint8_t *)malloc((size_t)v_cnt * 128);
+    uint8_t *rep   = (uint8_t *)malloc(v_cnt);
     if (!eq_u8 || !rep) {
         free(eq_u8); free(rep);
         return 0u;
     }
-    encode_raw_u8(seq, seq_len, eq_u8, rep);
-    for (uint32_t v = 0u; v < n16; v++) {
+    uint32_t got = encode_window_raw_u8(seq, seq_len, v_beg, v_cnt, eq_u8, rep);
+    for (uint32_t v = 0u; v < got; v++) {
         const uint8_t *er = eq_u8 + (size_t)v * 128;
         int8_t *cr = out_cq_s8 + (size_t)v * 128;
         int32_t sum_c = 0, sq = 0;
@@ -327,7 +343,25 @@ uint32_t twilight_engine_b_encode_query(
     }
     free(eq_u8);
     free(rep);
-    return n16;
+    return got;
+}
+
+uint32_t twilight_engine_b_encode_target(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    uint8_t       *out_et_u8,
+    int32_t       *out_bt_s32
+) {
+    return twilight_engine_b_encode_target_range(seq, seq_len, 0u, seq_len >> 4, out_et_u8, out_bt_s32);
+}
+
+uint32_t twilight_engine_b_encode_query(
+    const uint8_t *seq,
+    uint32_t       seq_len,
+    int8_t        *out_cq_s8,
+    int32_t       *out_bq_s32
+) {
+    return twilight_engine_b_encode_query_range(seq, seq_len, 0u, seq_len >> 4, out_cq_s8, out_bq_s32);
 }
 
 static inline int32_t dot128_u8_s8(const uint8_t * restrict a_u8, const int8_t * restrict b_s8) {

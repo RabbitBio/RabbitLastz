@@ -1,0 +1,16 @@
+{
+  "gpu_name": "NVIDIA GeForce RTX 3090",
+  "sm_count": 82,
+  "active_ctas_per_sm": 2,
+  "driver_reported_boost_ghz": 1.695,
+  "bit_exact_real_chr21_512x512_max_diff": 0,
+  "cactus_1mbp_tokens_m": 63488,
+  "cactus_1mbp_tokens_n": 63488,
+  "fused_in_register_mma_ms": 6.74,
+  "dram_matrix_writeback_saved_gb": 16.12,
+  "sustained_int8_tensor_core_tops": 153.1,
+  "peak_official_boost_1695mhz_tops": 284.65,
+  "mfu_vs_official_1695mhz_pct": 53.78,
+  "peak_driver_reported_clock_tops": 284.65,
+  "mfu_vs_driver_reported_clock_pct": 53.78
+}
